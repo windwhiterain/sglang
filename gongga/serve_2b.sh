@@ -25,6 +25,11 @@ if [[ -z ${PORT:-} ]]; then
 fi
 
 EXTRA=()
+# A served backend without a parser hands the model's own tool-call markup to the
+# caller as output text. State both parsers for the model being served: this was
+# the same hole the vLLM endpoint had.
+if [[ -n ${TOOL_PARSER:-} ]]; then EXTRA+=(--tool-call-parser "$TOOL_PARSER"); fi
+if [[ -n ${REASONING_PARSER:-} ]]; then EXTRA+=(--reasoning-parser "$REASONING_PARSER"); fi
 export KVMASK_STATS_FILE="$STATE/2b-$MODE-stats.jsonl"
 : >"$KVMASK_STATS_FILE"
 case "$MODE" in
@@ -69,6 +74,18 @@ export HF_HOME=${HF_HOME:-/home/whting/kv-mask/.cache/huggingface}
 export SGLANG_CACHE_DIR=${SGLANG_CACHE_DIR:-/home/whting/kv-mask/.cache/sglang}
 export SGLANG_JIT_CACHE_DIR=${SGLANG_JIT_CACHE_DIR:-/home/whting/kv-mask/.cache/sglang/jit}
 
+# FOREGROUND=1 is the shape a supervisor wants: no nohup, no pid file, the
+# process stays in this shell so systemd tracks the server itself.
+if [[ ${FOREGROUND:-0} == 1 ]]; then
+  exec env -u GONGGA_MODEL -u GONGGA_PROVIDER -u GONGGA_BASE_URL -u GONGGA_API_KEY \
+    "$VENV/bin/python" -m sglang.launch_server \
+    --model-path "$MODEL" --served-model-name "$SERVED" \
+    --host 0.0.0.0 --port "$PORT" --api-key sk-fake \
+    --context-length "$CTX" --mem-fraction-static "$MEM_FRACTION" \
+    --max-running-requests "$MAX_RUNNING" --chunked-prefill-size "$CHUNK" \
+    "${EXTRA[@]}" \
+    >>"$STATE/2b-$MODE.log" 2>&1
+fi
 env -u GONGGA_MODEL -u GONGGA_PROVIDER -u GONGGA_BASE_URL -u GONGGA_API_KEY \
   nohup "$VENV/bin/python" -m sglang.launch_server \
   --model-path "$MODEL" \

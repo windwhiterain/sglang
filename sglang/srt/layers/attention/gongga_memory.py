@@ -118,7 +118,10 @@ def _function_span(clean, start, end):
     opening = clean.rfind("<tool_call>", 0, start)
     closing = clean.find("</tool_call>", end)
     if opening < 0 or closing < 0:
-        raise ValueError("could not find the function-call structure for gongga_seq")
+        # A template that wraps a call in tags of its own (MiniCPM5 writes
+        # `<function name=...>`) has no `<tool_call>` to widen to, and the marked
+        # span is already the call.
+        return start, end
     return opening, closing + len("</tool_call>")
 
 
