@@ -284,6 +284,34 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
     ]
     unmasked_context = int(os.environ.get("KVMASK_UNMASKED_CONTEXT", "0"))
     requested_output = getattr(request, "max_output_tokens", None) or 0
+    admission_debug = os.environ.get("KVMASK_ADMISSION_DEBUG")
+    if admission_debug:
+        per_seq = []
+        for memory_id, lo, hi in masked_ranges:
+            for seq in range(lo, hi + 1):
+                per_seq.append({
+                    "seq": seq,
+                    "kind": spans.get(seq, (None, None, "?"))[2],
+                    "landed": seq in landed,
+                    "span": list(token_spans[seq]) if seq in token_spans else None,
+                })
+        record = {
+            "kind": "admission",
+            "upto": upto,
+            "view_generation": generation,
+            "tape": len(token_ids),
+            "masked_ranges": [list(r) for r in masked_ranges],
+            "ndrops": len(drops),
+            "masked_tokens": masked_tokens,
+            "unmasked_tokens": unmasked_tokens,
+            "requested_output": requested_output,
+            "unmasked_context": unmasked_context,
+            "would_refuse": unmasked_context > 0
+            and unmasked_tokens + requested_output > unmasked_context,
+            "per_seq": per_seq,
+        }
+        with open(admission_debug, "a") as stream:
+            stream.write(json.dumps(record, separators=(",", ":")) + "\n")
     if unmasked_context > 0 and unmasked_tokens + requested_output > unmasked_context:
         raise MemoryCapacityError(
             f"unmasked input {unmasked_tokens} plus requested output {requested_output} "
