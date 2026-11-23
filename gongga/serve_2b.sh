@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Serve MiniCPM5-2B (dense Llama, 4.8 GiB bf16) out of this tree.
+#
+# MODE=fast  the speed path: the configured attention backend, CUDA graphs on,
+#            nothing of the memory view. Weights are fully resident.
+# MODE=mask  the memory view: Triton eager, page size 1, gongga_memory armed.
+#            KVMASK_OFFLOAD=1 adds the hierarchical (host) cache.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=$(dirname "$HERE")
+MODEL=${MODEL:-/home/whting/kv-mask/models/MiniCPM5-2B}
+VENV=${VENV:-/home/whting/kv-mask/.venv-sglang}
+STATE=${STATE:-/home/whting/kv-mask/exp}
+MODE=${MODE:-fast}
+CTX=${CTX:-32768}
+MEM_FRACTION=${MEM_FRACTION:-0.90}
+MAX_RUNNING=${MAX_RUNNING:-1}
+CHUNK=${CHUNK:-4096}
+SERVED=${SERVED:-minicpm5-2b}
+
+if [[ -z ${PORT:-} ]]; then
+  PORT=$("$VENV/bin/python" -c \
+    'import socket; s=socket.socket(); s.bind(("0.0.0.0",0)); print(s.getsockname()[1]); s.close()')
+fi
+
+EXTRA=()
+export KVMASK_STATS_FILE="$STATE/2b-$MODE-stats.jsonl"
+: >"$KVMASK_STATS_FILE"
+case "$MODE" in
+  fast)
+    EXTRA+=(--attention-backend "${ATTN_BACKEND:-flashinfer}")
+    ;;
+  mask)
+    export KVMASK_MEMORY_RUNTIME=triton-eager
+    export KVMASK_VIEW_DIR="$STATE/views2b"
+    export KVMASK_UNMASKED_CONTEXT=${KVMASK_UNMASKED_CONTEXT:-$CTX}
+    mkdir -p "$KVMASK_VIEW_DIR"
+    EXTRA+=(--attention-backend triton --page-size 1 --disable-cuda-graph)
+    if [[ ${KVMASK_OFFLOAD:-0} == 1 ]]; then
+      EXTRA+=(--enable-hierarchical-cache
+              --hicache-ratio "${HICACHE_RATIO:-1.0}"
+              --hicache-write-policy write_back)
+    fi
+    ;;
+  *) echo "MODE must be fast or mask, not $MODE" >&2; exit 2 ;;
+esac
+
+# Shadow the venv's sglang with this worktree; the venv keeps torch and the rest.
+export PYTHONPATH="$TREE${PYTHONPATH:+:$PYTHONPATH}"
+export HF_HOME=${HF_HOME:-/home/whting/kv-mask/.cache/huggingface}
+export SGLANG_CACHE_DIR=${SGLANG_CACHE_DIR:-/home/whting/kv-mask/.cache/sglang}
+export SGLANG_JIT_CACHE_DIR=${SGLANG_JIT_CACHE_DIR:-/home/whting/kv-mask/.cache/sglang/jit}
+
+env -u GONGGA_MODEL -u GONGGA_PROVIDER -u GONGGA_BASE_URL -u GONGGA_API_KEY \
+  nohup "$VENV/bin/python" -m sglang.launch_server \
+  --model-path "$MODEL" \
+  --served-model-name "$SERVED" \
+  --host 0.0.0.0 --port "$PORT" --api-key sk-fake \
+  --context-length "$CTX" \
+  --mem-fraction-static "$MEM_FRACTION" \
+  --max-running-requests "$MAX_RUNNING" \
+  --chunked-prefill-size "$CHUNK" \
+  "${EXTRA[@]}" \
+  >"$STATE/2b-$MODE.log" 2>&1 &
+
+PID=$!
+echo "$PID" >"$STATE/2b-$MODE.pid"
+echo "$PORT" >"$STATE/2b-$MODE.port"
+
+for _ in $(seq 1 240); do
+  if curl -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+    echo "ready pid=$PID port=$PORT mode=$MODE tree=$TREE"
+    exit 0
+  fi
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "server died; tail of $STATE/2b-$MODE.log:" >&2
+    tail -30 "$STATE/2b-$MODE.log" >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo "no /health after 240s; pid=$PID stays up, log $STATE/2b-$MODE.log" >&2
+exit 1
