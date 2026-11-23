@@ -381,7 +381,11 @@ class TreeComponent(ABC):
         component whose values are not backed one-to-one by pool rows. A
         component whose per-node figure changes in place reports the delta
         through ``UnifiedTreeCore.adjust_component_size``."""
-        return self.value_len(node)
+        from sglang.srt.mem_cache.unified_cache.components.gongga_masked import (
+            masked_aware_reclaimable,
+        )
+
+        return masked_aware_reclaimable(self, node, self.value_len(node))
 
     def has_host_value_only(self, node: UnifiedTreeNode) -> bool:
         """Whether this component's data is evicted from device but host-backed."""
