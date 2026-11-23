@@ -42,6 +42,9 @@ case "$MODE" in
     # SCHED_DEBUG=1 makes the scheduler state host_hit per request: it is the
     # only per-arm answer to "did this view come from host".
     if [[ ${SCHED_DEBUG:-0} == 1 ]]; then export KVMASK_SCHED_DEBUG=1; fi
+    # OFFLOAD_DEBUG=1 traces the write-back path: cache_init states the policy,
+    # evict_leaf and build_backup state whether a row left the device.
+    if [[ ${OFFLOAD_DEBUG:-0} == 1 ]]; then export SGLANG_GONGGA_OFFLOAD_DEBUG=1; fi
     mkdir -p "$KVMASK_VIEW_DIR"
     EXTRA+=(--attention-backend triton --page-size 1 --disable-cuda-graph)
     if [[ -n ${MAX_TOTAL_TOKENS:-} ]]; then
