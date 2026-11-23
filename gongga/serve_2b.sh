@@ -30,6 +30,7 @@ export KVMASK_STATS_FILE="$STATE/2b-$MODE-stats.jsonl"
 case "$MODE" in
   fast)
     EXTRA+=(--attention-backend "${ATTN_BACKEND:-flashinfer}")
+    if [[ ${NO_GRAPH:-0} == 1 ]]; then EXTRA+=(--disable-cuda-graph); fi
     ;;
   mask)
     export KVMASK_MEMORY_RUNTIME=triton-eager
@@ -47,6 +48,10 @@ case "$MODE" in
 esac
 
 # Shadow the venv's sglang with this worktree; the venv keeps torch and the rest.
+export CUDA_HOME="$VENV/lib/python3.12/site-packages/nvidia/cu13"
+export PATH="$CUDA_HOME/bin:$VENV/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib:/home/whting/kv-mask/.compat/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LIBRARY_PATH="/home/whting/kv-mask/.compat/cuda/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export PYTHONPATH="$TREE${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HOME=${HF_HOME:-/home/whting/kv-mask/.cache/huggingface}
 export SGLANG_CACHE_DIR=${SGLANG_CACHE_DIR:-/home/whting/kv-mask/.cache/sglang}
