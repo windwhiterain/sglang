@@ -36,8 +36,14 @@ case "$MODE" in
     export KVMASK_MEMORY_RUNTIME=triton-eager
     export KVMASK_VIEW_DIR="$STATE/views2b"
     export KVMASK_UNMASKED_CONTEXT=${KVMASK_UNMASKED_CONTEXT:-$CTX}
+    # The masked row stores more positions than it hands back: the tree core's
+    # ledgers only agree while this states the masked figure there.
+    export SGLANG_GONGGA_MASKED_LEDGER=1
     mkdir -p "$KVMASK_VIEW_DIR"
     EXTRA+=(--attention-backend triton --page-size 1 --disable-cuda-graph)
+    if [[ -n ${MAX_TOTAL_TOKENS:-} ]]; then
+      EXTRA+=(--max-total-tokens "$MAX_TOTAL_TOKENS")
+    fi
     if [[ ${KVMASK_OFFLOAD:-0} == 1 ]]; then
       EXTRA+=(--enable-hierarchical-cache
               --hicache-ratio "${HICACHE_RATIO:-1.0}"
@@ -74,7 +80,9 @@ echo "$PID" >"$STATE/2b-$MODE.pid"
 echo "$PORT" >"$STATE/2b-$MODE.port"
 
 for _ in $(seq 1 240); do
-  if curl -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+  # sglang answers 503 while the engine is still coming up: the status code is
+  # the readiness signal, not curl's exit status.
+  if [[ $(curl -sS -o /dev/null -w '%{http_code}' -m 2         "http://127.0.0.1:$PORT/health" 2>/dev/null) == 200 ]]; then
     echo "ready pid=$PID port=$PORT mode=$MODE tree=$TREE"
     exit 0
   fi
