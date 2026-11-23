@@ -1323,15 +1323,6 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
         )
 
-        # A masked position owns no slot, so the node that holds it must not
-        # count one. The correction is applied per node, which is what keeps it
-        # honest: an eviction removes the corrected count together with the
-        # node, while a single running total would have to be un-done by every
-        # path that drops a node, including paths that never report the drop.
-        self.gongga_adjust_masked_holes(
-            req, new_last_node, req.kv.cache_protected_len, len(new_indices)
-        )
-
         # Update req fields
         req.kv.cache_protected_len = len(new_indices)
         req.last_node = new_last_node
@@ -3873,33 +3864,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
-
-    def gongga_adjust_masked_holes(
-        self, req, last_node: TreeNode, start: int, end: int
-    ) -> None:
-        """Take a masked row's holes out of the nodes that hold them.
-
-        The tree counts one slot per key position, but a masked position owns
-        none: its row entry is the pool's reserved sink. Each node is corrected
-        by the holes inside its own span, so the evictable/protected totals
-        describe slots rather than key positions.
-        """
-        if end <= start:
-            return
-        from sglang.srt.layers.attention.gongga_prefill import dropped_between
-
-        for info in self.tree_core.collect_path_info([last_node])[0]:
-            if info.full_value_len is None:
-                continue
-            low = max(info.path_start, start)
-            high = min(info.path_end, end)
-            if high <= low:
-                continue
-            holes = dropped_between(req, low, high)
-            if holes:
-                self.tree_core.adjust_component_size(
-                    info.node_id, ComponentType.FULL, -holes
-                )
 
     def evictable_size(self) -> int:
         return self.tree_core.evictable_size()
