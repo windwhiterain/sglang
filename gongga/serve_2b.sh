@@ -39,6 +39,9 @@ case "$MODE" in
     # The masked row stores more positions than it hands back: the tree core's
     # ledgers only agree while this states the masked figure there.
     export SGLANG_GONGGA_MASKED_LEDGER=1
+    # SCHED_DEBUG=1 makes the scheduler state host_hit per request: it is the
+    # only per-arm answer to "did this view come from host".
+    if [[ ${SCHED_DEBUG:-0} == 1 ]]; then export KVMASK_SCHED_DEBUG=1; fi
     mkdir -p "$KVMASK_VIEW_DIR"
     EXTRA+=(--attention-backend triton --page-size 1 --disable-cuda-graph)
     if [[ -n ${MAX_TOTAL_TOKENS:-} ]]; then
