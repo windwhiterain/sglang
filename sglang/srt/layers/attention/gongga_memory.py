@@ -115,14 +115,20 @@ def _token_span(offsets, start, end):
 
 
 def _function_span(clean, start, end):
-    opening = clean.rfind("<tool_call>", 0, start)
-    closing = clean.find("</tool_call>", end)
-    if opening < 0 or closing < 0:
-        # A template that wraps a call in tags of its own (MiniCPM5 writes
-        # `<function name=...>`) has no `<tool_call>` to widen to, and the marked
-        # span is already the call.
-        return start, end
-    return opening, closing + len("</tool_call>")
+    # The marked span is the call's name only; widen it to the whole rendered
+    # call so a masked function_call hides its arguments too. Each template
+    # wraps a call in its own tags: tool_call for some, MiniCPM5's function
+    # element for others. The nearest opening before the name and the nearest
+    # closing after it bound this call.
+    for opening_tag, closing_tag in (
+        ("<tool_call>", "</tool_call>"),
+        ("<function", "</function>"),
+    ):
+        opening = clean.rfind(opening_tag, 0, start)
+        closing = clean.find(closing_tag, end)
+        if opening >= 0 and closing >= 0:
+            return opening, closing + len(closing_tag)
+    return start, end
 
 
 def _parse_view(request):
