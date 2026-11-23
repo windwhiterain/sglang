@@ -428,8 +428,11 @@ def _extend_view(forward_batch, metadata, views):
             prefix_len, seq_len, device=forward_batch.seq_lens.device
         )
         keys = torch.arange(seq_len, device=forward_batch.seq_lens.device)
-        allowed = (query[:, None] >= keys[None, :]) & keep[None, :]
-        masks.append(allowed.to(torch.int8).flatten())
+        # One byte per (query, key), built in place: a bool tensor reinterpreted
+        # as int8 is the same bytes, so the mask costs one allocation, not three.
+        allowed = query[:, None] >= keys[None, :]
+        allowed &= keep[None, :]
+        masks.append(allowed.view(torch.int8).flatten())
         visible_lengths.append(int(keep.sum()))
         offset += extend_len * seq_len
         mask_indptr[row + 1] = offset
