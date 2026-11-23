@@ -568,6 +568,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
+        from sglang.srt.mem_cache.unified_cache.gongga_offload_debug import emit
+
+        emit(
+            "cache_init",
+            is_write_back=self.is_write_back,
+            write_policy=getattr(self.cache_controller, "write_policy", None),
+            hicache=get_memory().enable_hierarchical_cache,
+            attached=self.cache_controller is not None,
+        )
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
@@ -927,6 +936,18 @@ class UnifiedRadixCache(BasePrefixCache):
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
+        from sglang.srt.mem_cache.unified_cache.gongga_offload_debug import (
+            emit,
+            node_backuped,
+        )
+
+        emit(
+            "evict_leaf",
+            node_id=node_id,
+            backuped=node_backuped(self.tree_core, node_id),
+            backup_kv=result.backup_kv is not None,
+            is_write_back=self.is_write_back,
+        )
         self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(

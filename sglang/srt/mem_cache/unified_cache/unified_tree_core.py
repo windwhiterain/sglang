@@ -2641,6 +2641,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 ancestor = ancestor.parent
             # write_through: Ancestors first to preserve backup invariant
             chain.reverse()
+        from sglang.srt.mem_cache.unified_cache.gongga_offload_debug import (
+            backed_len,
+            emit,
+        )
+
+        # key_len is how many positions the node's key names; backed_len is how
+        # many of them own a slot. They are equal for a canonical row and differ
+        # for a row a memory view masked -- the difference a host copy carries.
+        for target in chain:
+            emit(
+                "build_backup",
+                node_id=target.id,
+                key_len=len(target.key) if target.key is not None else 0,
+                backed_len=backed_len(target),
+                component_type=int(BASE_COMPONENT_TYPE),
+                write_back=write_back,
+            )
         return BackupKV([target.id for target in chain])
 
     def commit_hicache_transfers(
