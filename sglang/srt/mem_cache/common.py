@@ -190,6 +190,11 @@ def free_kv_row_segments(
         allocator.free_segments(swa_alive)
 
 
+from sglang.srt.layers.attention.gongga_prefill import (
+    key_tokens as gongga_key_tokens,
+)
+
+
 def _req_radix_key(
     tree_cache: BasePrefixCache,
     req: Req,
@@ -204,6 +209,7 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    token_ids = gongga_key_tokens(req, token_ids)
     return RadixKey(
         token_ids=token_ids,
         extra_key=req.extra_key,

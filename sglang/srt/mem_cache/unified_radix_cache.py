@@ -51,6 +51,12 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
+from sglang.srt.layers.attention.gongga_offload import (
+    host_selection, record_load, sparse_prefix,
+)
+from sglang.srt.layers.attention.gongga_prefill import (
+    key_tokens as gongga_key_tokens,
+)
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -1168,6 +1174,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
         token_ids = req.full_untruncated_fill_ids[:up_to]
+        # The key is the view: a masked position is encoded out of the
+        # token-id space, so a full view never matches a masked tape and
+        # two requests share a prefix only where their masks agree.
+        token_ids = gongga_key_tokens(req, token_ids)
 
         if self.disable:
             if is_finished:
@@ -1258,7 +1268,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
         prompt_key = RadixKey(
-            req.origin_input_ids,
+            gongga_key_tokens(req, req.origin_input_ids),
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
@@ -1866,6 +1876,22 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> bool:
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        canonical_host_indices = kv_xfer.host_indices
+        keep = host_selection(req, canonical_host_indices)
+        if keep is not None and self.sidecar_pool_specs:
+            raise ValueError(
+                "gongga sparse load-back does not support KV-anchored sidecar pools"
+            )
+        if keep is not None:
+            kv_xfer.host_indices = canonical_host_indices[keep]
+            # Sparse views use request-private auxiliary state too. A
+            # canonical aux materialization would have no commit owner.
+            for component_type, transfers in list(comp_xfers.items()):
+                private = [x for x in transfers if not x.nodes_to_load]
+                if private:
+                    comp_xfers[component_type] = private
+                else:
+                    del comp_xfers[component_type]
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
@@ -1876,7 +1902,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # when the Full-KV load is skipped by thresholding. max(1, ...): an
         # entirely empty spec (e.g. foreign-pin rejection) must never report
         # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
+        if (kv_tokens < max(1, self.load_back_threshold if keep is None else 1) and not comp_xfers) or (
             mem_quota is not None and kv_tokens + result.delta > mem_quota
         ):
             self.dec_lock_ref(node_id, ancestor_lock_params)
@@ -1921,18 +1947,51 @@ class UnifiedRadixCache(BasePrefixCache):
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
-        # Commit the loaded KV back onto the node + apply its emitted actions.
-        self._apply_cache_actions(
-            self.tree_core.commit_load_back(
-                node_id, device_indices, kv_xfer, comp_xfers
+        if keep is None:
+            # A full view publishes the loaded KV on the canonical nodes.
+            self._apply_cache_actions(
+                self.tree_core.commit_load_back(
+                    node_id, device_indices, kv_xfer, comp_xfers
+                )
             )
-        )
+        else:
+            # A masked view owns only visible slots. Host-only canonical
+            # nodes must not publish the request row's dummy positions.
+            resident_chunks = []
+            for info in self.tree_core.collect_path_info([node_id])[0]:
+                if info.full_value_len is None or info.path_end <= req.prefix_len:
+                    continue
+                value = self.tree_core.get_component_device_value(
+                    info.node_id, ComponentType.FULL
+                )
+                resident_chunks.append(
+                    value[max(0, req.prefix_len - info.path_start) :]
+                )
+            resident = (
+                torch.cat(resident_chunks)
+                if resident_chunks
+                else device_indices[:0]
+            )
+            req.gongga_sparse_base_node = req.last_node
+            req.gongga_sparse_prefix = torch.cat(
+                [sparse_prefix(keep, device_indices), resident]
+            )
+            req.kv.memory_sparse_private_end = req.prefix_len + len(keep)
+            req.kv.memory_sparse_protected_end = (
+                req.kv.memory_sparse_private_end + resident.numel()
+            )
+            req.skip_radix_cache_insert = True
+        record_load(req, canonical_host_indices, device_indices, keep)
 
-        self.ongoing_load_back[node_id] = _OngoingLoadBack(
+        pending = _OngoingLoadBack(
             node_id,
             self.inc_lock_ref(node_id).to_dec_params(),
             host_anchor_params,
         )
+        if keep is None:
+            self.ongoing_load_back[node_id] = pending
+        else:
+            self.ongoing_load_back.setdefault(node_id, []).append(pending)
 
         return True
 
@@ -3559,11 +3618,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     and self.buffer_pipeline.try_finish_load_back(ack_id)
                 ):
                     continue
-                node, lock_params, host_lock_params = self.ongoing_load_back.pop(ack_id)
-                self.dec_lock_ref(node, lock_params)
-                self.dec_host_lock_ref(node, host_lock_params)
-                # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
-                self.tree_core.finish_load_back(node)
+                pending = self.ongoing_load_back.pop(ack_id)
+                records = pending if isinstance(pending, list) else [pending]
+                for node, lock_params, host_lock_params in records:
+                    self.dec_lock_ref(node, lock_params)
+                    self.dec_host_lock_ref(node, host_lock_params)
+                    # Host copies stay as reclaimable canonical duplicates.
+                    self.tree_core.finish_load_back(node)
 
             if self.metrics_collector is not None:
                 for pool, num_tokens in (ack.num_tokens_by_pool or {}).items():
@@ -3608,6 +3669,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         ):
             if self.load_back(best_match_node_id, mem_quota, req=req):
+                sparse = getattr(req, "gongga_sparse_prefix", None)
+                if sparse is not None:
+                    return sparse.numel(), best_match_node_id
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -3801,14 +3865,37 @@ class UnifiedRadixCache(BasePrefixCache):
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
 
+    def gongga_holes(self) -> int:
+        """Slot-zero entries among the tree's current values.
+
+        The tree core counts one slot per key position, but a masked
+        position owns none: its row entry is the pool's reserved sink.
+        Counting those as evictable would over-state free memory to
+        admission. The count is measured from the tree whenever the
+        tree's own total changes, so a row leaving the tree takes its
+        holes with it: a correction kept by hand is one that disagrees
+        with the number it corrects, and a stale one hides evictable
+        memory until nothing can be admitted at all.
+        """
+        total = self.tree_core.evictable_size()
+        if getattr(self, '_gongga_hole_basis', None) != total:
+            values = self.tree_core.all_values_flatten()
+            self._gongga_holes = int(
+                values.numel() - torch.count_nonzero(values)
+            )
+            self._gongga_hole_basis = total
+        return getattr(self, '_gongga_holes', 0)
+
     def evictable_size(self) -> int:
-        return self.tree_core.evictable_size()
+        return max(0, self.tree_core.evictable_size() - self.gongga_holes())
 
     def protected_size(self) -> int:
         return self.tree_core.protected_size()
 
     def full_evictable_size(self) -> int:
-        return self.tree_core.full_evictable_size()
+        return max(
+            0, self.tree_core.full_evictable_size() - self.gongga_holes()
+        )
 
     def full_protected_size(self) -> int:
         return self.tree_core.full_protected_size()
@@ -3885,7 +3972,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 (nid, wt.node_id) for nid, wt in self.ongoing_write_through.items()
             ]
         ongoing_load_back = [
-            (nid, lb.node_id) for nid, lb in self.ongoing_load_back.items()
+            (nid, record.node_id)
+            for nid, pending in self.ongoing_load_back.items()
+            for record in (pending if isinstance(pending, list) else [pending])
         ]
         self.tree_core.sanity_check(ongoing_write_through, ongoing_load_back)
 
@@ -3954,7 +4043,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         root = self.root_node_handle(req.extra_key)
-        path = self.tree_core.collect_full_device_indices(req.last_node, root)
+        base_node = getattr(req, "gongga_sparse_base_node", req.last_node)
+        path = self.tree_core.collect_full_device_indices(base_node, root)
+        sparse = getattr(req, "gongga_sparse_prefix", None)
+        if sparse is not None:
+            path = torch.cat([path, sparse])
         if self.linker is not None:
             tail = self.linker.private_load_indices.get(req.rid)
             if tail is not None:

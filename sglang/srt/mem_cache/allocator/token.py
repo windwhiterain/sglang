@@ -65,6 +65,12 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+        # Slot zero is the pool's reserved sink: a gongga view leaves it
+        # at the positions it masks, so it reaches here and must never
+        # be re-issued as an ordinary page.
+        free_index = free_index[free_index != 0]
+        if free_index.numel() == 0:
+            return
 
         if self.free_group is None:
             if self.need_sort:

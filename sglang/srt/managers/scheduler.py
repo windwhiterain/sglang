@@ -2692,6 +2692,7 @@ class Scheduler(
 
     def init_req_max_new_tokens(self, req):
         input_len = len(req.origin_input_ids)
+        _kdbg = os.environ.get("KVMASK_SCHED_DEBUG")
         max_new_tokens = (
             req.sampling_params.max_new_tokens
             if req.sampling_params.max_new_tokens is not None
@@ -2707,11 +2708,21 @@ class Scheduler(
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
         # Keep this bound consistent with PrefillAdder's admission budget.
+        # A view has two lengths: the tape, which bounds positions, and
+        # the visible input, which bounds slots. One subtraction of one
+        # length states both, and that holds only while the two agree.
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+
         max_new_tokens = max(
             0,
             min(
                 max_new_tokens,
-                self.max_req_len - input_len - 1,
+                self.model_config.context_len - 1 - input_len,
+                self.max_total_num_tokens
+                - 1
+                - visible_extend_len(req, 0, input_len),
             ),
         )
         # PrefillAdder reserves one page per shard; the allocator reserves one.
@@ -2720,20 +2731,30 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        # The pool holds the visible positions plus the output, and the
+        # allocator's own bound is what states it.
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
-            input_len,
+            visible_extend_len(req, 0, input_len),
             max_new_tokens,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             chunk_size=self.chunked_prefill_size,
         )
         if max_new_tokens is None:
+            if _kdbg:
+                print(f"KDBG init_req ABORT rid={req.rid} input_len={input_len}", flush=True)
             req.set_finish_with_abort(
                 f"Request prompt exceeds the KV memory budget: input_len={input_len}."
             )
             max_new_tokens = 0
 
         req.sampling_params.max_new_tokens = max(0, max_new_tokens)
+        if _kdbg:
+            print(
+                f"KDBG init_req rid={req.rid} input_len={input_len} "
+                f"max_new={req.sampling_params.max_new_tokens}",
+                flush=True,
+            )
         # Clipping above can push max_new_tokens below min_new_tokens, which
         # would suppress EOS for the whole generation. Restore the invariant.
         if req.sampling_params.min_new_tokens > req.sampling_params.max_new_tokens:
@@ -3478,6 +3499,12 @@ class Scheduler(
         self.output_streamer.stream_output([req], req.return_logprob)
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                f"KDBG recv rid={req.rid} fill={len(req.origin_input_ids)} "
+                f"finished={req.finished()}",
+                flush=True,
+            )
         if not self._set_or_validate_priority(req):
             self._release_aborted_request(req)
             return

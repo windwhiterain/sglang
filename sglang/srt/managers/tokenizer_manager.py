@@ -1770,6 +1770,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ):
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                f"KDBG dispatch rid={tokenized_obj.rid} "
+                f"input={len(tokenized_obj.input_ids)}",
+                flush=True,
+            )
         prepared_mm_items = []
         prepared_embeds = []
         dispatched = False

@@ -956,6 +956,8 @@ class ReqKvInfo:
 
     # The request's own KV is [cache_protected_len, kv_allocated_len).
     cache_protected_len: int = 0  # Tree cache owns [0, here) (matched or inserted)
+    memory_sparse_private_end: int = 0
+    memory_sparse_protected_end: int = 0
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0

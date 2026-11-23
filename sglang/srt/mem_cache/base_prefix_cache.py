@@ -502,11 +502,21 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
         allocator = self.token_to_kv_pool_allocator
         row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
+        segments = []
+        for start, end in coalesce_ranges(ranges):
+            sparse_stop = min(end, kv.memory_sparse_private_end)
+            if start < sparse_stop:
+                indices = row[start:sparse_stop]
+                segments.append((indices[indices != 0], start))
+            protected_stop = min(end, kv.memory_sparse_protected_end)
+            if end > protected_stop:
+                ordinary_start = max(start, protected_stop)
+                segments.append((row[ordinary_start:end], ordinary_start))
         # Adjacent pieces whose seam falls inside one (DCP-widened) page would
         # free that page twice; the allocator rejects that, so merge them first.
         free_kv_row_segments(
             allocator,
-            [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
+            segments,
             swa_evicted_seqlen=kv.get_evicted_seqlen(ComponentType.SWA),
             swa_dead_lo=kv.swa_dead_lo(allocator.page_size),
         )

@@ -94,6 +94,7 @@ class ModelCard(BaseModel):
     root: Optional[str] = None
     parent: Optional[str] = None
     max_model_len: Optional[int] = None
+    max_unmasked_model_len: Optional[int] = None
 
 
 class ModelList(BaseModel):
@@ -227,6 +228,12 @@ class UsageInfo(BaseModel):
     reasoning_tokens: Optional[int] = 0
     # The OpenAI location of reasoning_tokens; set only when there are some.
     completion_tokens_details: Optional[CompletionTokensDetails] = None
+    gongga_unmasked_input_tokens: Optional[int] = Field(
+        default=None, exclude=True
+    )
+    gongga_memory_tokens: list[dict] = Field(
+        default_factory=list, exclude=True
+    )
 
 
 class StreamOptions(BaseModel):
@@ -1929,6 +1936,8 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _gongga_view: Optional[Dict[str, Any]] = PrivateAttr(default=None)
+    _gongga_prompt_ids: Optional[list[int]] = PrivateAttr(default=None)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
@@ -1983,6 +1992,7 @@ class ResponsesRequest(PDRoutingFields):
     cache_salt: Optional[str] = Field(
         default=None, description="Cache salt for request caching"
     )
+    gongga_memory: Optional[Dict[str, Any]] = None
 
     # Deprecated: use routed_dp_rank instead
     data_parallel_rank: Optional[int] = None
@@ -2292,6 +2302,12 @@ class ResponsesResponse(BaseModel):
         )
         return {
             "input_tokens": usage.prompt_tokens,
+            "gongga_unmasked_input_tokens": (
+                usage.gongga_unmasked_input_tokens
+                if usage.gongga_unmasked_input_tokens is not None
+                else usage.prompt_tokens
+            ),
+            "gongga_memory_tokens": usage.gongga_memory_tokens,
             "input_tokens_details": {
                 "cached_tokens": cached,
                 # required (no default) in the SDK's InputTokensDetails model

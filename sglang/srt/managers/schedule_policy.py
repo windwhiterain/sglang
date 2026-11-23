@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
@@ -902,6 +903,7 @@ class PrefillAdder:
         request_slot_reserve: int = 0,
         is_chunked_continuation: bool = False,
         replay_len: int = 0,
+        kv_extend_len: Optional[int] = None,
     ):
         """Charge one admitted request against the prefill budgets.
 
@@ -913,10 +915,19 @@ class PrefillAdder:
         first with rounding slack unspent.
         """
         # TODO(lsyin): check this workaround logic, which only ensures the prefill will not out of memory, and may be too conservative
+        # A view makes two numbers that are one for an ordinary prompt:
+        # the slots this extend allocates (visible positions) and the
+        # rows the step runs (every position, masked or not). The KV
+        # reservation prices the slots; the compute budgets and the
+        # logs price the rows.
         raw_extend_input_len = extend_input_len
-        extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        extend_input_len = self.ceil_paged_tokens(
+            raw_extend_input_len if kv_extend_len is None else kv_extend_len
+        )
         compute_charge = (
-            raw_extend_input_len if self.exact_chunk_fill else extend_input_len
+            raw_extend_input_len
+            if self.exact_chunk_fill
+            else self.ceil_paged_tokens(raw_extend_input_len)
         ) + replay_len
 
         self.memory_budget.reserve(
@@ -1138,6 +1149,18 @@ class PrefillAdder:
         )
 
     def add_chunked_req(self, req: Req):
+        result = self._add_chunked_req_inner(req)
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                f"KDBG add_chunked_req rid={req.rid} prefix={req.prefix_len} "
+                f"fill={len(req.full_untruncated_fill_ids)} "
+                f"end={req.extend_end} rem_chunk={self.rem_chunk_tokens} "
+                f"cont={result is not None}",
+                flush=True,
+            )
+        return result
+
+    def _add_chunked_req_inner(self, req: Req):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -1182,16 +1205,22 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+        # The view masks part of this extend, and a masked position owns no
+        # device slot, so only the visible tokens are charged.
+        visible_len = visible_extend_len(req, req.prefix_len, new_len)
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
         if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
             paged_input=(
-                self.ceil_paged_tokens(new_len)
+                self.ceil_paged_tokens(visible_len)
                 + self.per_req_token_overhead
                 + request_slot_reserve
             ),
-            extend_input_len=new_len,
+            extend_input_len=visible_len,
             max_new_tokens=self._swa_new_tokens(req),
             chunk_limit=self.rem_chunk_tokens,
         ):
@@ -1216,6 +1245,9 @@ class PrefillAdder:
             mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
             request_slot_reserve=request_slot_reserve,
             is_chunked_continuation=True,
+            kv_extend_len=visible_extend_len(
+                req, req.prefix_len, req.extend_len
+            ),
         )
 
         # Return if chunked prefill not finished
@@ -1395,6 +1427,21 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        result = self._add_one_req_inner(req, has_chunked_req, truncation_align_size)
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                f"KDBG add_one_req rid={req.rid} prefix={req.prefix_len} "
+                f"fill={len(req.full_untruncated_fill_ids)} "
+                f"host_hit={req.host_hit_length} "
+                f"max_new={req.sampling_params.max_new_tokens} "
+                f"admitted={len(self.can_run_list)} -> {result}",
+                flush=True,
+            )
+        return result
+
+    def _add_one_req_inner(
+        self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
+    ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
 
@@ -1409,7 +1456,18 @@ class PrefillAdder:
             CLIP_MAX_NEW_TOKENS,
         )
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        total_tokens = cand_extend_input_len + max_new + self.per_req_token_overhead
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+
+        # This budget counts KV slots, and a masked position owns none.
+        # The masked span still travels through the forward, but its
+        # compute is bounded by the chunk grid, not by a slot count.
+        total_tokens = (
+            visible_extend_len(req, req.prefix_len, cand_extend_input_len)
+            + max_new
+            + self.per_req_token_overhead
+        )
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Reuse this reservation when committing admission.
         mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
@@ -1496,6 +1554,13 @@ class PrefillAdder:
                             )[0]
                         )
                         full_load_tokens = len(full_transfer.host_indices)
+                    if req.rid.startswith("kvmask-"):
+                        from sglang.srt.layers.attention.gongga_offload import (
+                            visible_host_token_count,
+                        )
+                        full_load_tokens = visible_host_token_count(
+                            req, full_load_tokens
+                        )
                     if not self.memory_budget.prepare_load_back(
                         full_tokens=(
                             full_load_tokens
@@ -1567,7 +1632,9 @@ class PrefillAdder:
                     if isinstance(admission, AddReqResult):
                         return admission
                 req.prefix_len += req.host_loaded_length
-                if self.tree_cache.load_back_is_cache_owned():
+                if self.tree_cache.load_back_is_cache_owned() and getattr(
+                    req, "gongga_sparse_prefix", None
+                ) is None:
                     req.kv.cache_protected_len = req.prefix_len
 
             if (
@@ -1599,6 +1666,45 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         has_chunked_req: bool = False,
     ) -> _PrefillAdmission | AddReqResult:
+        result = self._select_prefill_admission_inner(
+            req,
+            total_tokens=total_tokens,
+            host_hit_length=host_hit_length,
+            swa_host_hit_length=swa_host_hit_length,
+            truncation_align_size=truncation_align_size,
+            has_chunked_req=has_chunked_req,
+        )
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                f"KDBG select rid={req.rid} total={total_tokens} "
+                f"host_hit={host_hit_length} -> {result}",
+                flush=True,
+            )
+            if result is AddReqResult.NO_TOKEN:
+                print(
+                    f"KDBG nofit rid={req.rid} remaining_total={self.memory_budget.remaining_total} "
+                    f"remaining_swa={self.memory_budget.remaining_swa} "
+                    f"available={self.token_to_kv_pool_allocator.available_size()} "
+                    f"full_evictable={self.tree_cache.full_evictable_size()} "
+                    f"evictable={self.tree_cache.evictable_size()} "
+                    f"holes={getattr(self.tree_cache, '_gongga_holes', None)} "
+                    f"tree_evictable={self.tree_cache.tree_core.evictable_size()} "
+                    f"tree_full_evictable={self.tree_cache.tree_core.full_evictable_size()} "
+                    f"swa_evictable={self.tree_cache.swa_evictable_size()}",
+                    flush=True,
+                )
+        return result
+
+    def _select_prefill_admission_inner(
+        self,
+        req: Req,
+        *,
+        total_tokens: int,
+        host_hit_length: int,
+        swa_host_hit_length: int,
+        truncation_align_size: Optional[int],
+        has_chunked_req: bool = False,
+    ) -> _PrefillAdmission | AddReqResult:
         """Select a prefill shape without allocating or publishing cached KV."""
         prefix_len = req.prefix_len + host_hit_length
         extend_len = len(req.full_untruncated_fill_ids) - prefix_len
@@ -1614,9 +1720,13 @@ class PrefillAdder:
             chunk_limit -= replay_len
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
-            extend_input_len=extend_len,
+            extend_input_len=visible_extend_len(req, prefix_len, extend_len),
             total_tokens=total_tokens,
             swa_host_hit_length=swa_host_hit_length,
             chunk_limit=chunk_limit,
@@ -1691,6 +1801,10 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
@@ -1701,6 +1815,9 @@ class PrefillAdder:
                 req, extend_input_len=admission.extend_len
             ),
             replay_len=admission.replay_len,
+            kv_extend_len=visible_extend_len(
+                req, admission.prefix_len, admission.extend_len
+            ),
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 

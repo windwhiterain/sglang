@@ -2003,6 +2003,11 @@ async def available_models():
                 id=served_model_name,
                 root=served_model_name,
                 max_model_len=_global_state.tokenizer_manager.model_config.context_len,
+                max_unmasked_model_len=(
+                    int(__import__("os").environ["KVMASK_UNMASKED_CONTEXT"])
+                    if __import__("os").environ.get("KVMASK_UNMASKED_CONTEXT")
+                    else None
+                ),
             )
         )
 
@@ -2044,6 +2049,11 @@ async def retrieve_model(model: str):
         id=model,
         root=model,
         max_model_len=_global_state.tokenizer_manager.model_config.context_len,
+        max_unmasked_model_len=(
+            int(__import__("os").environ["KVMASK_UNMASKED_CONTEXT"])
+            if __import__("os").environ.get("KVMASK_UNMASKED_CONTEXT")
+            else None
+        ),
     )
 
 

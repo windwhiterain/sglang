@@ -1,0 +1,454 @@
+"""Validate gongga's declarative memory view and apply it to Triton metadata."""
+
+import hashlib
+import json
+import os
+import uuid
+from pathlib import Path
+
+import torch
+
+
+class MemoryCapacityError(ValueError):
+    pass
+
+
+def _get(item, name):
+    return item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+
+
+def _set(item, name, value):
+    if isinstance(item, dict):
+        item[name] = value
+    else:
+        setattr(item, name, value)
+
+
+def _item_type(item):
+    return _get(item, "type") or "message"
+
+
+def _mark_text(value, start, end):
+    if not isinstance(value, str):
+        raise ValueError("gongga_seq currently requires textual content")
+    leading = value[: len(value) - len(value.lstrip())]
+    trailing = value[len(value.rstrip()) :]
+    core = value[len(leading) : len(value) - len(trailing)]
+    return leading + start + core + end + trailing
+
+
+def _mark_content(item, start, end):
+    content = _get(item, "content")
+    if isinstance(content, str):
+        _set(item, "content", _mark_text(content, start, end))
+        return
+    if not isinstance(content, list) or not content:
+        raise ValueError("gongga_seq could not mark empty or non-textual content")
+    textual = {"input_text", "output_text", "reasoning_text", "text"}
+    for part in content:
+        if _get(part, "type") not in textual:
+            raise ValueError("gongga_seq rejects non-textual content parts")
+    _set(content[0], "text", _mark_text(_get(content[0], "text"), start, ""))
+    _set(content[-1], "text", _mark_text(_get(content[-1], "text"), "", end))
+
+
+def _mark_item(item, index, nonce):
+    start = f"__GONGGA_{nonce}_START_{index}__"
+    end = f"__GONGGA_{nonce}_END_{index}__"
+    kind = _item_type(item)
+    if kind in {"message", "reasoning"}:
+        _mark_content(item, start, end)
+    elif kind in {"function_call", "custom_tool_call"}:
+        name = _get(item, "name")
+        arguments = _get(item, "arguments") if kind == "function_call" else _get(item, "input")
+        if not isinstance(name, str) or not isinstance(arguments, str):
+            raise ValueError(f"gongga_seq requires a textual {kind}")
+        _set(item, "name", _mark_text(name, start, end))
+    elif kind == "function_call_output":
+        output = _get(item, "output")
+        if isinstance(output, str):
+            _set(item, "output", _mark_text(output, start, end))
+        else:
+            _set(item, "content", output)
+            _mark_content(item, start, end)
+    else:
+        raise ValueError(f"gongga_seq is not implemented for item type {kind!r}")
+    return start, end
+
+
+def _adjust_positions(marked, markers, start, end):
+    # A template may drop an item's text. Such an item has no token span; a
+    # duplicated or half-dropped marker pair is never a safe position inference.
+    counts = {marker: marked.count(marker) for marker in {start, end, *markers}}
+    if any(count > 1 for count in counts.values()):
+        raise ValueError("memory marker rendering did not preserve every marker once")
+    mine = (counts[start], counts[end])
+    if mine == (0, 0):
+        return None
+    if mine != (1, 1):
+        raise ValueError("memory marker rendering kept only half of an item's marker pair")
+    positions = [
+        (marked.index(marker), len(marker))
+        for marker, count in counts.items()
+        if count == 1
+    ]
+
+    def adjust(position):
+        return position - sum(size for other, size in positions if other < position)
+
+    return adjust(marked.index(start)), adjust(marked.index(end))
+
+
+def _token_span(offsets, start, end):
+    if end <= start:
+        return None
+    lo = None
+    hi = None
+    for index, (left, right) in enumerate(offsets):
+        if left == right:
+            continue
+        if left < end and right > start:
+            if lo is None:
+                lo = index
+            hi = index + 1
+    return None if lo is None else (lo, hi)
+
+
+def _function_span(clean, start, end):
+    opening = clean.rfind("<tool_call>", 0, start)
+    closing = clean.find("</tool_call>", end)
+    if opening < 0 or closing < 0:
+        raise ValueError("could not find the function-call structure for gongga_seq")
+    return opening, closing + len("</tool_call>")
+
+
+def _parse_view(request):
+    value = getattr(request, "gongga_memory", None)
+    if not isinstance(value, dict):
+        raise ValueError("gongga_memory must be an object")
+    upto = value.get("upto_seq")
+    generation = value.get("view_generation")
+    masked = value.get("masked")
+    if (
+        not isinstance(upto, int)
+        or upto < 0
+        or not isinstance(generation, int)
+        or generation < 0
+        or not isinstance(masked, list)
+    ):
+        raise ValueError(
+            "gongga_memory needs non-negative upto_seq/view_generation and a masked list"
+        )
+    ranges = []
+    for block in masked:
+        if not isinstance(block, dict):
+            raise ValueError("every masked memory block must be an object")
+        memory_id = block.get("memory_id")
+        lo = block.get("start_seq")
+        hi = block.get("end_seq")
+        if (
+            not isinstance(memory_id, str)
+            or not isinstance(lo, int)
+            or not isinstance(hi, int)
+            or lo <= 0
+            or hi < lo
+            or hi > upto
+        ):
+            raise ValueError(f"invalid masked memory block {block!r}")
+        ranges.append((memory_id, lo, hi))
+    return upto, generation, ranges
+
+
+def _view_directory():
+    view_dir = os.environ.get("KVMASK_VIEW_DIR")
+    if not view_dir:
+        raise ValueError("KVMASK_VIEW_DIR is required for gongga_memory")
+    return Path(view_dir)
+
+
+async def prepare_memory_view(request, processed_messages, tokenizer, render_again):
+    if os.environ.get("KVMASK_MEMORY_RUNTIME") != "triton-eager":
+        raise ValueError(
+            "gongga_memory requires the Triton eager memory runtime; refusing an ordinary prompt"
+        )
+    upto, generation, masked_ranges = _parse_view(request)
+    view_dir = _view_directory()
+    items = request.input
+    if not isinstance(items, list):
+        raise ValueError("gongga_memory requires a list of seq-annotated input items")
+    token_ids = processed_messages.prompt_ids
+    if not isinstance(token_ids, list):
+        raise ValueError("memory mapping requires engine token ids")
+    # Language-only Responses keeps the rendered text empty and carries ids.
+    prompt = processed_messages.prompt or tokenizer.decode(
+        token_ids, skip_special_tokens=False
+    )
+
+    nonce = uuid.uuid4().hex
+    marked_request = request.model_copy(deep=True)
+    spans = {}
+    markers = []
+    for index, item in enumerate(marked_request.input):
+        seq = _get(item, "gongga_seq")
+        if seq is None:
+            continue
+        if not isinstance(seq, int) or seq <= 0 or seq > upto:
+            raise ValueError(f"invalid gongga_seq {seq!r}")
+        if seq in spans:
+            raise ValueError(f"duplicate gongga_seq {seq}")
+        start, end = _mark_item(item, index, nonce)
+        markers.extend((start, end))
+        spans[seq] = (start, end, _item_type(item))
+    if not spans or max(spans) != upto:
+        raise ValueError("gongga_memory requires every seq through upto_seq to be annotated")
+
+    marked_result = await render_again(marked_request)
+    marked_processed = marked_result[3]
+    if not isinstance(marked_processed.prompt_ids, list):
+        raise ValueError("memory mapping could not render marked engine token ids")
+    marked_prompt = marked_processed.prompt or tokenizer.decode(
+        marked_processed.prompt_ids, skip_special_tokens=False
+    )
+    clean = marked_prompt
+    for marker in markers:
+        clean = clean.replace(marker, "")
+    if clean != prompt:
+        shared = min(len(clean), len(prompt))
+        index = next((i for i in range(shared) if clean[i] != prompt[i]), shared)
+        raise ValueError(
+            "memory markers changed the rendered prompt; refusing inferred seq positions: "
+            f"index={index}, clean={clean[max(0, index - 60):index + 160]!r}, "
+            f"original={prompt[max(0, index - 60):index + 160]!r}"
+        )
+
+    encoding = None
+    mismatch = ""
+    for add_special_tokens in (False, True):
+        candidate = tokenizer(
+            prompt,
+            add_special_tokens=add_special_tokens,
+            return_offsets_mapping=True,
+        )
+        actual = list(candidate["input_ids"])
+        if actual == list(token_ids):
+            encoding = candidate
+            break
+        shared = min(len(actual), len(token_ids))
+        index = next((i for i in range(shared) if actual[i] != token_ids[i]), shared)
+        mismatch = (
+            f"add_special_tokens={add_special_tokens}, lengths={len(actual)}/{len(token_ids)}, "
+            f"first_difference={index}, actual={actual[max(0, index - 3):index + 4]}, "
+            f"engine={list(token_ids)[max(0, index - 3):index + 4]}"
+        )
+    if encoding is None:
+        raise ValueError(f"offset tokenization differs from the engine prompt: {mismatch}")
+    offsets = encoding["offset_mapping"]
+    token_spans = {}
+    landed = set()
+    for seq, (start, end, kind) in spans.items():
+        adjusted = _adjust_positions(marked_prompt, markers, start, end)
+        if adjusted is None:
+            continue
+        landed.add(seq)
+        start_char, end_char = adjusted
+        if kind in {"function_call", "custom_tool_call"}:
+            start_char, end_char = _function_span(clean, start_char, end_char)
+        span = _token_span(offsets, start_char, end_char)
+        if span is not None:
+            token_spans[seq] = span
+
+    drops = set()
+    blocks = []
+    for memory_id, lo, hi in masked_ranges:
+        block_drops = []
+        for seq in range(lo, hi + 1):
+            span = token_spans.get(seq)
+            if span is None:
+                if seq not in landed:
+                    continue
+                raise ValueError(f"masked seq {seq} has no proven token span in {memory_id}")
+            block_drops.append(span)
+            drops.add(span)
+        blocks.append({"memory_id": memory_id, "drops": sorted(block_drops)})
+    masked_tokens = sum(hi - lo for lo, hi in drops)
+    unmasked_tokens = len(token_ids) - masked_tokens
+    memory_tokens = [
+        {
+            "memory_id": block["memory_id"],
+            "tokens": sum(hi - lo for lo, hi in set(block["drops"])),
+        }
+        for block in blocks
+    ]
+    unmasked_context = int(os.environ.get("KVMASK_UNMASKED_CONTEXT", "0"))
+    requested_output = getattr(request, "max_output_tokens", None) or 0
+    if unmasked_context > 0 and unmasked_tokens + requested_output > unmasked_context:
+        raise MemoryCapacityError(
+            f"unmasked input {unmasked_tokens} plus requested output {requested_output} "
+            f"exceeds KVMASK_UNMASKED_CONTEXT={unmasked_context}"
+        )
+
+    cache_salt = hashlib.sha256(
+        json.dumps(
+            {
+                "drops": sorted(drops),
+                "previous_salt": getattr(request, "cache_salt", None),
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    request_id = f"kvmask-{uuid.uuid4().hex}"
+    view = {
+        "request_id": request_id,
+        "upto_seq": upto,
+        "view_generation": generation,
+        "drops": sorted(drops),
+        "blocks": blocks,
+        "unmasked_tokens": unmasked_tokens,
+        "memory_tokens": memory_tokens,
+        "cache_salt": cache_salt,
+    }
+    view_dir.mkdir(parents=True, exist_ok=True)
+    temporary = view_dir / f".{request_id}.tmp"
+    target = view_dir / f"{request_id}.json"
+    temporary.write_text(json.dumps(view, separators=(",", ":")))
+    temporary.replace(target)
+    request.request_id = request_id
+    request._gongga_view = view
+    request._gongga_prompt_ids = token_ids
+    return view
+
+
+def apply_usage_view(request, usage):
+    view = getattr(request, "_gongga_view", None)
+    usage.gongga_unmasked_input_tokens = (
+        view["unmasked_tokens"] if view is not None else usage.prompt_tokens
+    )
+    usage.gongga_memory_tokens = view["memory_tokens"] if view is not None else []
+
+
+def _load_view(rid):
+    if not isinstance(rid, str) or not rid.startswith("kvmask-"):
+        return None
+    path = _view_directory() / f"{rid}.json"
+    if not path.is_file():
+        raise RuntimeError(f"gongga memory view is missing for {rid}")
+    return json.loads(path.read_text())
+
+
+def _record_view(forward_batch, views, visible_lengths):
+    stats_file = os.environ.get("KVMASK_STATS_FILE")
+    if not stats_file:
+        return
+    event = {
+        "kind": "mask_view",
+        "mode": str(forward_batch.forward_mode),
+        "requests": [
+            {
+                "request_id": rid,
+                "upto_seq": view["upto_seq"],
+                "view_generation": view["view_generation"],
+                "visible_tokens": visible,
+            }
+            for rid, view, visible in zip(
+                forward_batch.rids, views, visible_lengths, strict=True
+            )
+            if view is not None
+        ],
+    }
+    with open(stats_file, "a") as stream:
+        stream.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+
+def _decode_view(forward_batch, metadata, req_to_token, views):
+    seq_lens = forward_batch.seq_lens_cpu
+    if seq_lens is None:
+        seq_lens = forward_batch.seq_lens.tolist()
+    req_indices = forward_batch.req_pool_indices_cpu
+    if req_indices is None:
+        req_indices = forward_batch.req_pool_indices.tolist()
+    indices = []
+    visible_lengths = []
+    offset = 0
+    kv_indptr = torch.zeros(
+        len(views) + 1,
+        dtype=metadata.kv_indptr.dtype,
+        device=metadata.kv_indptr.device,
+    )
+    for row, (req_index, seq_len, view) in enumerate(
+        zip(req_indices, seq_lens, views, strict=True)
+    ):
+        seq_len = int(seq_len)
+        keep = torch.ones(seq_len, dtype=torch.bool, device=req_to_token.device)
+        if view is not None:
+            for lo, hi in view["drops"]:
+                if hi > seq_len:
+                    raise RuntimeError(
+                        f"memory drop [{lo}, {hi}) exceeds decode tape {seq_len} for {view['request_id']}"
+                    )
+                keep[lo:hi] = False
+        logical = torch.arange(seq_len, device=req_to_token.device)[keep]
+        indices.append(req_to_token[int(req_index), logical])
+        visible = int(logical.numel())
+        visible_lengths.append(visible)
+        offset += visible
+        kv_indptr[row + 1] = offset
+    metadata.kv_indptr = kv_indptr
+    metadata.kv_indices = torch.cat(indices)
+    return visible_lengths
+
+
+def _extend_view(forward_batch, metadata, views):
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    if prefix_lens is None or extend_lens is None:
+        raise RuntimeError("gongga memory prefill requires CPU sequence lengths")
+    masks = []
+    visible_lengths = []
+    mask_indptr = torch.zeros(
+        len(views) + 1,
+        dtype=torch.int64,
+        device=forward_batch.seq_lens.device,
+    )
+    offset = 0
+    for row, (prefix_len, extend_len, view) in enumerate(
+        zip(prefix_lens, extend_lens, views, strict=True)
+    ):
+        prefix_len = int(prefix_len)
+        extend_len = int(extend_len)
+        seq_len = prefix_len + extend_len
+        keep = torch.ones(seq_len, dtype=torch.bool, device=forward_batch.seq_lens.device)
+        if view is not None:
+            for lo, hi in view["drops"]:
+                # A chunked prefill has not reached the later source spans yet.
+                keep[max(lo, 0) : min(hi, seq_len)] = False
+        query = torch.arange(
+            prefix_len, seq_len, device=forward_batch.seq_lens.device
+        )
+        keys = torch.arange(seq_len, device=forward_batch.seq_lens.device)
+        allowed = (query[:, None] >= keys[None, :]) & keep[None, :]
+        masks.append(allowed.to(torch.int8).flatten())
+        visible_lengths.append(int(keep.sum()))
+        offset += extend_len * seq_len
+        mask_indptr[row + 1] = offset
+    metadata.custom_mask = torch.cat(masks)
+    metadata.mask_indptr = mask_indptr
+    return visible_lengths
+
+
+def apply_memory_view(forward_batch, metadata, req_to_token):
+    views = [_load_view(rid) for rid in (forward_batch.rids or [])]
+    active = any(view is not None and view["drops"] for view in views)
+    forward_batch.gongga_memory_active = active
+    if not active:
+        return None
+    if forward_batch.forward_mode.is_decode_or_idle():
+        if forward_batch.spec_info is not None:
+            raise RuntimeError("gongga memory does not support speculative decode")
+        visible_lengths = _decode_view(forward_batch, metadata, req_to_token, views)
+        _record_view(forward_batch, views, visible_lengths)
+        return torch.tensor(visible_lengths, dtype=torch.int64, device=req_to_token.device)
+    if forward_batch.forward_mode.is_extend():
+        visible_lengths = _extend_view(forward_batch, metadata, views)
+        _record_view(forward_batch, views, visible_lengths)
+        return None
+    raise RuntimeError(f"gongga memory does not support {forward_batch.forward_mode}")

@@ -34,6 +34,11 @@ from sglang.srt.utils import (
     next_power_of_2,
     support_triton,
 )
+from sglang.srt.layers.attention.gongga_prefill import (
+    scatter_sparse_extend,
+    sparse_extend_keeps,
+    visible_slot_count,
+)
 from sglang.srt.utils.common import is_pin_memory_available
 
 _is_hip = is_hip()
@@ -417,7 +422,21 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
-    if reuse_kv is not None and any(reuse_kv):
+    sparse_keeps = sparse_extend_keeps(batch, alloc_page_size)
+    if sparse_keeps is not None:
+        # A fully masked extend is still a real extend: the row needs
+        # one entry per position, every one the pool's sink, and no
+        # slot at all. Asking the allocator for zero tokens yields that
+        # empty template, so the count below may be zero.
+        out_cache_loc = scatter_sparse_extend(
+            alloc_token_slots(
+                batch.tree_cache,
+                visible_slot_count(sparse_keeps, batch.extend_lens),
+            ),
+            sparse_keeps,
+            batch.extend_lens,
+        )
+    elif reuse_kv is not None and any(reuse_kv):
         out_cache_loc = _alloc_extend_loc_with_kv_reuse(
             batch,
             reuse_kv,

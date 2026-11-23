@@ -23,6 +23,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.gongga_memory import apply_memory_view
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mha,
@@ -1156,6 +1157,15 @@ class TritonAttnBackend(AttentionBackend):
             lean_locks=lean_locks,
             uneven_batch=uneven_batch,
         )
+        gongga_visible_lens = apply_memory_view(
+            forward_batch, self.forward_metadata, self.req_to_token
+        )
+        if gongga_visible_lens is not None:
+            self.get_num_kv_splits(
+                self.forward_metadata.num_kv_splits,
+                gongga_visible_lens.clamp_min(1),
+                self.forward_metadata.uneven_batch,
+            )
 
     def init_cuda_graph_state(
         self,
@@ -1908,6 +1918,9 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_kv_offsets=window_kv_offsets,
             xai_temperature_len=layer.xai_temperature_len,
+            skip_prefix_custom_mask=not getattr(
+                forward_batch, "gongga_memory_active", False
+            ),
             page_size=self.page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
@@ -2396,7 +2409,11 @@ class TritonAttnBackend(AttentionBackend):
             get_is_capture_mode,
         )
 
-        if self.enable_deterministic or envs.SGLANG_DISABLE_LEAN_ATTENTION.get():
+        if (
+            self.enable_deterministic
+            or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
+            or getattr(forward_batch, "gongga_memory_active", False)
+        ):
             enable_lean = False
         else:
             enable_lean = self.enable_lean_attention

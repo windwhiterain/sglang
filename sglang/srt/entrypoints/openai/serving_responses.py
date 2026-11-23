@@ -103,6 +103,11 @@ from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.layers.attention.gongga_memory import (
+    MemoryCapacityError,
+    apply_usage_view,
+    prepare_memory_view,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -446,8 +451,26 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ) = await self._make_request(
                     request, prev_response, tokenizer, tool_adapter=tool_adapter
                 )
+                if request.gongga_memory is not None:
+                    await prepare_memory_view(
+                        request,
+                        processed_messages,
+                        tokenizer,
+                        lambda marked: self._make_request(
+                            marked,
+                            prev_response,
+                            tokenizer,
+                            tool_adapter=tool_adapter,
+                        ),
+                    )
+                    engine_prompts[0] = request._gongga_prompt_ids
                 require_reasoning = processed_messages.require_reasoning
 
+        except MemoryCapacityError as e:
+            return self.create_error_response(
+                str(e), err_type="capacity_error", status_code=503,
+                param="gongga_memory",
+            )
         except _MediaInputValidationError as e:
             return self.create_error_response(str(e))
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
@@ -858,6 +881,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
         except ValueError as e:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG generator ValueError: {e}", flush=True)
             return self.create_error_response(str(e))
 
         status = "completed"
@@ -956,6 +981,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             total_tokens=num_prompt_tokens + num_generated_tokens,
             reasoning_tokens=num_reasoning_tokens,
         )
+        apply_usage_view(request, usage)
         if self.enable_prompt_tokens_details and num_cached_tokens:
             usage.prompt_tokens_details = PromptTokenUsageInfo(
                 cached_tokens=num_cached_tokens
@@ -3019,6 +3045,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             total_tokens=total_tokens_meta or (prompt_tokens + completion_tokens),
             reasoning_tokens=reasoning_tokens_meta,
         )
+        apply_usage_view(request, usage)
         if self.enable_prompt_tokens_details and cached_tokens:
             usage.prompt_tokens_details = PromptTokenUsageInfo(
                 cached_tokens=cached_tokens
