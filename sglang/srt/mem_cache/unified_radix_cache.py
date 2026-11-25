@@ -3757,6 +3757,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
+        self.flush_pending_loads()
 
         (
             write_finish_count,
@@ -3796,6 +3797,24 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None or self.cache_controller is None:
             return
         self.cache_controller.start_writing()
+
+    def flush_pending_loads(self) -> None:
+        """Submit pending H2D load-backs as a merged operation.
+
+        Symmetric with flush_pending_backups. A load_back registered by admission
+        is normally submitted by the prefill batch that consumes it
+        (ready_to_load_host_cache), within the same get_new_batch_prefill pass.
+        check_hicache_events runs before that pass, so any load still queued here
+        is one whose consuming batch never built (the request was retracted,
+        aborted or preempted after init_load_back). Left alone it never gets an
+        ack, ongoing_load_back never drains, is_fully_idle stays False and the
+        idle loop busy-spins. Submitting it lets its completion drain. A load
+        queued by the upcoming pass is submitted there with its own consumer
+        index, so this never steals a live batch's load.
+        """
+        if self.linker is not None or self.cache_controller is None:
+            return
+        self.cache_controller.start_loading()
 
     def ready_to_load_host_cache(self) -> int:
         """Notify the cache controller to start the KV cache loading."""
