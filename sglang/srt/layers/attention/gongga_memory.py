@@ -324,15 +324,16 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             f"exceeds KVMASK_UNMASKED_CONTEXT={unmasked_context}"
         )
 
-    cache_salt = hashlib.sha256(
-        json.dumps(
-            {
-                "drops": sorted(drops),
-                "previous_salt": getattr(request, "cache_salt", None),
-            },
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
+    # SPEC Memory Mask: the tape is append-only; a mask hides KV at attention
+    # time and never rewrites it, so a prefix token's KV is invariant under later
+    # mask/eviction/recall. gongga_prefill.key_tokens already keys every position
+    # by its mask state, so the radix salt must be constant for the stable prefix
+    # to cache. The old sha256(drops + previous_salt) chain made every request's
+    # salt unique, namespacing the whole radix tree per request and forcing a full
+    # re-prefill (#cached-token: 0). A constant salt restores prefix hits; the
+    # per-token mask key separates views and extra_key still isolates sessions.
+    cache_salt = None
+    request.cache_salt = cache_salt
     request_id = f"kvmask-{uuid.uuid4().hex}"
     view = {
         "request_id": request_id,
