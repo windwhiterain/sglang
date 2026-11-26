@@ -30,6 +30,9 @@ EXTRA=()
 # the same hole the vLLM endpoint had.
 if [[ -n ${TOOL_PARSER:-} ]]; then EXTRA+=(--tool-call-parser "$TOOL_PARSER"); fi
 if [[ -n ${REASONING_PARSER:-} ]]; then EXTRA+=(--reasoning-parser "$REASONING_PARSER"); fi
+# A template that only emits its thinking preamble when told to leaves the
+# model with no place to think: unset is not the same as off.
+if [[ -n ${TEMPLATE_KWARGS:-} ]]; then EXTRA+=(--default-chat-template-kwargs "$TEMPLATE_KWARGS"); fi
 export KVMASK_STATS_FILE="$STATE/2b-$MODE-stats.jsonl"
 : >"$KVMASK_STATS_FILE"
 case "$MODE" in
