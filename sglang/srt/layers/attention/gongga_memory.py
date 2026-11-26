@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import uuid
+from array import array
 from pathlib import Path
 
 import torch
@@ -135,6 +136,96 @@ def _view_directory():
     if not view_dir:
         raise ValueError("KVMASK_VIEW_DIR is required for gongga_memory")
     return Path(view_dir)
+
+
+_MASKS_HEADER = b"GGM1"
+_MASKS_LIMIT = 1 << 16
+
+
+def _tape_digest(token_ids):
+    """The digest of a token prefix, so the masks stored for it can be trusted."""
+    return hashlib.sha256(array("q", token_ids).tobytes()).digest()
+
+
+def _view_key(drops):
+    """One view named by exactly the spans it hides; the empty name is the clean view."""
+    return ",".join(f"{low}-{high}" for low, high in sorted(drops))
+
+
+def _rle(masks):
+    """A masks array as (count, ordinal) runs, which a tape holds few of."""
+    runs = []
+    for ordinal in masks:
+        if runs and runs[-1][1] == ordinal:
+            runs[-1][0] += 1
+        else:
+            runs.append([1, ordinal])
+    return runs
+
+
+def _masks_path(view_dir, session):
+    if not isinstance(session, str) or not session:
+        raise ValueError(
+            "gongga_memory requires the request to name its session (extra_key): "
+            "the mask a position was keyed under is that session's own history, "
+            "and two sessions must never read one another's"
+        )
+    return view_dir / f"{session}.masks"
+
+
+def _load_masks(view_dir, session, token_ids):
+    """This session's masks for a prefix of this tape: (views, masks, tail).
+
+    A stored array belongs to the token prefix it was written for, so both its
+    length and that prefix's digest must agree. Either one failing means the pairs
+    really did change -- a cut, a clone, a different transcript under the same id
+    -- and the array is dropped rather than extended over positions it never
+    measured.
+    """
+    empty = ({}, array("H"), 0)
+    path = _masks_path(view_dir, session)
+    try:
+        blob = path.read_bytes()
+    except FileNotFoundError:
+        return empty
+    if not blob.startswith(_MASKS_HEADER):
+        return empty
+    end = blob.find(b"\n", len(_MASKS_HEADER))
+    if end < 0:
+        return empty
+    try:
+        header = json.loads(blob[len(_MASKS_HEADER) : end])
+        masks = array("H")
+        masks.frombytes(blob[end + 1 :])
+        digest = bytes.fromhex(header["digest"])
+        views = {str(key): int(value) for key, value in header["views"].items()}
+        tail = int(header["tail"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return empty
+    if len(masks) > len(token_ids) or _tape_digest(token_ids[: len(masks)]) != digest:
+        return empty
+    return views, masks, tail
+
+
+def _store_masks(view_dir, session, token_ids, views, masks, tail):
+    """Replace this session's masks with one covering ``token_ids[:len(masks)]``."""
+    path = _masks_path(view_dir, session)
+    header = {
+        "digest": _tape_digest(token_ids[: len(masks)]).hex(),
+        "tail": tail,
+        "views": views,
+    }
+    blob = b"".join(
+        (
+            _MASKS_HEADER,
+            json.dumps(header, separators=(",", ":")).encode(),
+            b"\n",
+            masks.tobytes(),
+        )
+    )
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_bytes(blob)
+    temporary.replace(path)
 
 
 async def prepare_memory_view(request, processed_messages, tokenizer, render_again):
@@ -283,6 +374,30 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             block_drops.append(span)
             drops.add(span)
         blocks.append({"memory_id": memory_id, "drops": sorted(block_drops)})
+    # A position is keyed by the mask it was generated under, and that pair never
+    # changes once written: a mask declared later belongs to the tokens added after
+    # it, so the covered prefix keeps its own masks and only the positions past it
+    # are filled in. Deriving the whole array from this request's ranges (what the
+    # key used to do) rewrote the keys of positions already hashed, and the radix
+    # match died where the span began.
+    session = getattr(request, "extra_key", None)
+    views, masks, tail = _load_masks(view_dir, session, token_ids)
+    if len(views) >= _MASKS_LIMIT - 1:
+        # A session this long has outlived its view table; its pairs are re-keyed
+        # from the clean view rather than refused.
+        views, masks, tail = {}, array("H"), 0
+    covered = len(masks)
+    if covered < len(token_ids):
+        masks.extend(array("H", [tail]) * (len(token_ids) - covered))
+    view_key = _view_key(drops)
+    if view_key:
+        ordinal = views.get(view_key)
+        if ordinal is None:
+            ordinal = len(views) + 1
+            views[view_key] = ordinal
+    else:
+        ordinal = 0
+    _store_masks(view_dir, session, token_ids, views, masks, ordinal)
     masked_tokens = sum(hi - lo for lo, hi in drops)
     unmasked_tokens = len(token_ids) - masked_tokens
     memory_tokens = [
@@ -348,6 +463,12 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         "unmasked_tokens": unmasked_tokens,
         "memory_tokens": memory_tokens,
         "cache_salt": cache_salt,
+        # The mask each position of this tape was generated under, as runs, and the
+        # ordinal the positions this request generates will carry. The engine keys
+        # every position by its own pair, so neither value may be re-derived from
+        # this request's masked ranges.
+        "masks": _rle(masks),
+        "masks_tail": ordinal,
     }
     view_dir.mkdir(parents=True, exist_ok=True)
     temporary = view_dir / f".{request_id}.tmp"

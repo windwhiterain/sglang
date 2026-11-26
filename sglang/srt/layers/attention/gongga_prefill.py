@@ -27,15 +27,44 @@ def _drops(req):
     changes, and re-reading the file inside a per-step loop would turn an O(1)
     check into a disk read.
     """
-    cached = getattr(req, "gongga_view_drops", None)
-    if cached is not None:
-        return cached or None
-    from sglang.srt.layers.attention.gongga_memory import _load_view
-
-    view = _load_view(req.rid)
+    view = _view(req)
     drops = None if view is None else (view["drops"] or None)
     req.gongga_view_drops = drops or []
     return drops
+
+
+def _view(req):
+    """This request's view, read once however many times a step asks for it."""
+    cached = getattr(req, "gongga_view_record", None)
+    if cached is not None:
+        return cached
+    from sglang.srt.layers.attention.gongga_memory import _load_view
+
+    req.gongga_view_record = _load_view(req.rid)
+    return req.gongga_view_record
+
+
+def _masks(req):
+    """The mask each position of this request's tape was generated under, or None.
+
+    A position already in the tape keeps the ordinal it was recorded with, so a
+    mask declared later cannot move it; the request only fills in the positions it
+    adds itself.
+    """
+    cached = getattr(req, "gongga_token_masks", None)
+    if cached is not None:
+        return cached or None
+    view = _view(req)
+    runs = view.get("masks") if view else None
+    if not runs:
+        req.gongga_token_masks = []
+        return None
+    masks = array("H")
+    for count, ordinal in runs:
+        masks.extend(array("H", [ordinal]) * count)
+    req.gongga_token_masks = masks
+    req.gongga_token_tail = int(view.get("masks_tail", 0) or 0)
+    return masks
 
 
 def _emit(event):
@@ -128,14 +157,24 @@ def key_tokens(req, token_ids):
     # The pair, as the request states it: a token's key is the token with the mask
     # it was generated under. Nothing here derives a mask from a range, which is
     # what used to rewrite the keys of positions already hashed.
-    carried = getattr(req, "gongga_token_masks", None)
+    carried = _masks(req)
     if carried is not None:
-        masks = np.asarray(carried, dtype=np.int64)[: len(marks)]
-        if len(masks) == len(marks):
-            paired = (marks << 20) ^ (masks * MASKED_KEY_BASE)
-            encoded = array("q")
-            encoded.frombytes(paired.tobytes())
-            return encoded
+        # The array covers the tape the request was prepared for. The positions past
+        # it are the ones this request generates, and they were generated under its
+        # own decode mask, so they carry that and not a clean view: a fallback here
+        # would key a finished turn's insert differently from the next prefill.
+        masks = np.full(
+            len(marks),
+            int(getattr(req, "gongga_token_tail", 0) or 0),
+            dtype=np.int64,
+        )
+        covered = min(len(carried), len(marks))
+        if covered:
+            masks[:covered] = np.asarray(carried, dtype=np.int64)[:covered]
+        paired = (marks << 20) ^ (masks * MASKED_KEY_BASE)
+        encoded = array("q")
+        encoded.frombytes(paired.tobytes())
+        return encoded
     drops = _drops(req)
     if drops is None:
         return token_ids
