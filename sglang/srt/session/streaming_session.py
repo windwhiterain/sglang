@@ -197,7 +197,16 @@ class StreamingSession:
         slot = self.borrowed_slot(req)
         if slot is None:
             return False
-        if slot.publishes_prompt:
+        # A masked turn's visible KV is append-only (SPEC Memory Mask): persist it
+        # under the marked key so an identical (token,mask) history hits
+        # device-resident across requests instead of re-prefilling. The slot alone
+        # keeps KV only within one session; the tree shares it. This reuses the
+        # first prompt's lock transfer, and release_session frees only past
+        # cache_protected_len, so the published prefix is never double-freed.
+        masked_turn = req.rid.startswith("kvmask-") and bool(
+            getattr(req, "gongga_view_drops", None)
+        )
+        if slot.publishes_prompt or masked_turn:
             req.lock, slot.lock = slot.lock, None
             self.cache.checkpoint_into_tree(req, up_to=up_to, **kwargs)
             self._lock_to_slot(req, slot)
