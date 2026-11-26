@@ -7,6 +7,7 @@ from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
+    ToolCallItem,
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
@@ -30,6 +31,16 @@ _PARAM_WITH_NAME_REGEX = re.compile(
     r"<param\s+name=[\'\"]([^\'\"]+)[\'\"]>([\s\S]*?)</param>", re.DOTALL
 )
 _PARAM_MISSING_NAME_REGEX = re.compile(r"<param(?![^>]*\bname=)[^>]*>", re.DOTALL)
+# The param a call is still writing: its body runs to the end of the block so far.
+_OPEN_PARAM_REGEX = re.compile(r"<param\s+name=['\"]([^'\"]+)['\"]>([\s\S]*)$", re.DOTALL)
+
+
+def _param_value(raw: str) -> str:
+    """A param's body as the arguments hold it: CDATA unwrapped, edges trimmed."""
+    text = (raw or "").strip()
+    if text.startswith("<![CDATA[") and text.endswith("]]>"):
+        text = text[len("<![CDATA[") : -len("]]>")]
+    return text.strip()
 
 
 def get_argument_type(
@@ -69,6 +80,8 @@ class MiniCPM5Detector(BaseFormatDetector):
         self.bot_token = "<function"
         self.eot_token = "</function>"
         self.func_call_regex = r"<function.*?</function>"
+        # Whether the call now being written has already been announced by name.
+        self._streamed_name = False
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a MiniCPM-4 V3 XML-styled tool call."""
@@ -248,14 +261,100 @@ class MiniCPM5Detector(BaseFormatDetector):
         while len(self.streamed_args_for_tool) <= self.current_tool_id:
             self.streamed_args_for_tool.append("")
 
-        self.prev_tool_call_arr[self.current_tool_id] = {
+        index = self.current_tool_id
+        full = call.parameters
+        streamed = self.streamed_args_for_tool[index]
+        # The reader accumulates the chunks it was sent, so only what it has not seen
+        # travels: an open block already carried the arguments' prefix.
+        keeps_prefix = full.startswith(streamed)
+        remainder = full[len(streamed) :] if keeps_prefix else full
+        self.prev_tool_call_arr[index] = {
             "name": call.name,
-            "arguments": json.loads(call.parameters),
+            "arguments": json.loads(full),
         }
-        self.streamed_args_for_tool[self.current_tool_id] = call.parameters
-        call.tool_index = self.current_tool_id
+        self.streamed_args_for_tool[index] = streamed + remainder
+        call.tool_index = index
         self.current_tool_id += 1
-        all_calls.append(call)
+        # A call whose whole body already went out owes the reader nothing more.
+        announced = self._streamed_name
+        self._streamed_name = False
+        if remainder or not announced:
+            call.parameters = remainder
+            all_calls.append(call)
+
+    def _arguments_so_far(
+        self, block: str, func_name: str, name_to_tool: Dict[str, Tool]
+    ) -> str:
+        """The arguments JSON of an unfinished block, as far as it has arrived.
+
+        # Invariant
+        # The text is a prefix of what `detect_and_parse` returns for the finished
+        # block: same order, same separators, same value normalization. A value still
+        # arriving is spelled without its closing quote; a value whose type makes its
+        # text differ from its JSON waits until it is complete, so a reader that
+        # concatenates the chunks holds exactly the arguments the call ends with.
+        """
+        pieces = ["{"]
+        separator = ""
+        cursor = block.find(">") + 1
+        for match in _PARAM_WITH_NAME_REGEX.finditer(block, cursor):
+            key = match.group(1).strip()
+            value = _param_value(match.group(2))
+            if get_argument_type(func_name, key, name_to_tool) != "string":
+                value, _ = parse_arguments(value)
+            pieces.append(
+                "%s%s: %s"
+                % (
+                    separator,
+                    json.dumps(key, ensure_ascii=False),
+                    json.dumps(value, ensure_ascii=False),
+                )
+            )
+            separator = ", "
+            cursor = match.end()
+        open_match = _OPEN_PARAM_REGEX.search(block, cursor)
+        if open_match:
+            key = open_match.group(1).strip()
+            arg_type = get_argument_type(func_name, key, name_to_tool)
+            if arg_type is None or arg_type == "string":
+                spelled = json.dumps(_param_value(open_match.group(2)), ensure_ascii=False)
+                # No closing quote: the value is still growing.
+                pieces.append(
+                    "%s%s: %s"
+                    % (separator, json.dumps(key, ensure_ascii=False), spelled[:-1])
+                )
+        return "".join(pieces)
+
+    def _stream_open_block(self, block: str, tools: List[Tool], all_calls: List) -> None:
+        """Announce a call still being written, then what its arguments grew by.
+
+        # Invariant
+        # One call index, one name: the name travels with the first chunk, and every
+        # later chunk carries only the suffix that arrived since the last one.
+        """
+        match = _FUNC_NAME_V1_REGEX.search(block)
+        if not match:
+            return
+        name = match.group(1).strip()
+        name_to_tool = {t.function.name: t for t in tools if t.function.name}
+        if self.current_tool_id == -1:
+            self.current_tool_id = 0
+            self.prev_tool_call_arr = []
+            self.streamed_args_for_tool = [""]
+        index = self.current_tool_id
+        while len(self.streamed_args_for_tool) <= index:
+            self.streamed_args_for_tool.append("")
+        candidate = self._arguments_so_far(block, name, name_to_tool)
+        streamed = self.streamed_args_for_tool[index]
+        grew = candidate.startswith(streamed) and len(candidate) > len(streamed)
+        delta = candidate[len(streamed) :] if grew else ""
+        if grew:
+            self.streamed_args_for_tool[index] = candidate
+        if not self._streamed_name:
+            self._streamed_name = True
+            all_calls.append(ToolCallItem(tool_index=index, name=name, parameters=delta))
+        elif delta:
+            all_calls.append(ToolCallItem(tool_index=index, parameters=delta))
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
@@ -288,6 +387,8 @@ class MiniCPM5Detector(BaseFormatDetector):
             end = current_text.find(self.eot_token)
             if end == -1:
                 self._buffer = current_text
+                # The block is still being written: what the reader watches grow.
+                self._stream_open_block(current_text, tools, all_calls)
                 break
 
             block = current_text[: end + len(self.eot_token)]

@@ -117,15 +117,28 @@ def key_tokens(req, token_ids):
     is offset out of the token-id space, so an encoded position can never equal
     a real token and a full view can never match a masked one.
     """
-    drops = _drops(req)
-    if drops is None or len(token_ids) == 0:
-        return token_ids
     import numpy as np
 
     if isinstance(token_ids, array):
         marks = np.frombuffer(token_ids, dtype=np.int64).copy()
     else:
         marks = np.asarray(token_ids, dtype=np.int64).copy()
+    if len(marks) == 0:
+        return token_ids
+    # The pair, as the request states it: a token's key is the token with the mask
+    # it was generated under. Nothing here derives a mask from a range, which is
+    # what used to rewrite the keys of positions already hashed.
+    carried = getattr(req, "gongga_token_masks", None)
+    if carried is not None:
+        masks = np.asarray(carried, dtype=np.int64)[: len(marks)]
+        if len(masks) == len(marks):
+            paired = (marks << 20) ^ (masks * MASKED_KEY_BASE)
+            encoded = array("q")
+            encoded.frombytes(paired.tobytes())
+            return encoded
+    drops = _drops(req)
+    if drops is None:
+        return token_ids
     for low, high in drops:
         low = max(low, 0)
         high = min(high, len(marks))
