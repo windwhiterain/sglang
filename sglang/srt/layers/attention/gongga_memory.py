@@ -76,44 +76,6 @@ def _mark_item(item, index, nonce):
     return start, end
 
 
-def _adjust_positions(marked, markers, start, end):
-    # A template may drop an item's text. Such an item has no token span; a
-    # duplicated or half-dropped marker pair is never a safe position inference.
-    counts = {marker: marked.count(marker) for marker in {start, end, *markers}}
-    if any(count > 1 for count in counts.values()):
-        raise ValueError("memory marker rendering did not preserve every marker once")
-    mine = (counts[start], counts[end])
-    if mine == (0, 0):
-        return None
-    if mine != (1, 1):
-        raise ValueError("memory marker rendering kept only half of an item's marker pair")
-    positions = [
-        (marked.index(marker), len(marker))
-        for marker, count in counts.items()
-        if count == 1
-    ]
-
-    def adjust(position):
-        return position - sum(size for other, size in positions if other < position)
-
-    return adjust(marked.index(start)), adjust(marked.index(end))
-
-
-def _token_span(offsets, start, end):
-    if end <= start:
-        return None
-    lo = None
-    hi = None
-    for index, (left, right) in enumerate(offsets):
-        if left == right:
-            continue
-        if left < end and right > start:
-            if lo is None:
-                lo = index
-            hi = index + 1
-    return None if lo is None else (lo, hi)
-
-
 def _function_span(clean, start, end):
     # The marked span is the call's name only; widen it to the whole rendered
     # call so a masked function_call hides its arguments too. Each template
@@ -252,17 +214,59 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
     if encoding is None:
         raise ValueError(f"offset tokenization differs from the engine prompt: {mismatch}")
     offsets = encoding["offset_mapping"]
+    # The marker set is identical for every seq, so counts and positions are
+    # computed once here, not re-scanned over the whole tape per seq (the old
+    # per-seq _adjust_positions was O(seq * markers * tape) -- ~27s on an 86k
+    # tape even on a cache hit). Adjustment uses a prefix sum + bisect.
+    import bisect
+    marker_counts = {m: marked_prompt.count(m) for m in set(markers)}
+    if any(c > 1 for c in marker_counts.values()):
+        raise ValueError("memory marker rendering did not preserve every marker once")
+    marker_pos = {
+        m: marked_prompt.index(m) for m, c in marker_counts.items() if c == 1
+    }
+    ordered = sorted((p, len(m)) for m, p in marker_pos.items())
+    pos_starts = [p for p, _ in ordered]
+    size_prefix = [0]
+    for _, size in ordered:
+        size_prefix.append(size_prefix[-1] + size)
+
+    def _adjust(position):
+        return position - size_prefix[bisect.bisect_left(pos_starts, position)]
+
+    # Non-special token char ranges are monotonic; a span is a bisect range, not
+    # a per-seq linear scan of every offset.
+    tok_lefts, tok_rights, tok_idx = [], [], []
+    for index, (left, right) in enumerate(offsets):
+        if left != right:
+            tok_lefts.append(left)
+            tok_rights.append(right)
+            tok_idx.append(index)
+
+    def _span(start, end):
+        if end <= start:
+            return None
+        lo = bisect.bisect_right(tok_rights, start)
+        hi = bisect.bisect_left(tok_lefts, end)
+        if lo >= hi:
+            return None
+        return (tok_idx[lo], tok_idx[hi - 1] + 1)
+
     token_spans = {}
     landed = set()
     for seq, (start, end, kind) in spans.items():
-        adjusted = _adjust_positions(marked_prompt, markers, start, end)
-        if adjusted is None:
+        cs, ce = marker_counts.get(start, 0), marker_counts.get(end, 0)
+        if (cs, ce) == (0, 0):
             continue
+        if (cs, ce) != (1, 1):
+            raise ValueError(
+                "memory marker rendering kept only half of an item's marker pair"
+            )
         landed.add(seq)
-        start_char, end_char = adjusted
+        start_char, end_char = _adjust(marker_pos[start]), _adjust(marker_pos[end])
         if kind in {"function_call", "custom_tool_call"}:
             start_char, end_char = _function_span(clean, start_char, end_char)
-        span = _token_span(offsets, start_char, end_char)
+        span = _span(start_char, end_char)
         if span is not None:
             token_spans[seq] = span
 
