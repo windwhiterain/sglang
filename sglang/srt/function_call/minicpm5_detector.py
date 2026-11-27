@@ -31,8 +31,6 @@ _PARAM_WITH_NAME_REGEX = re.compile(
     r"<param\s+name=[\'\"]([^\'\"]+)[\'\"]>([\s\S]*?)</param>", re.DOTALL
 )
 _PARAM_MISSING_NAME_REGEX = re.compile(r"<param(?![^>]*\bname=)[^>]*>", re.DOTALL)
-# The param a call is still writing: its body runs to the end of the block so far.
-_OPEN_PARAM_REGEX = re.compile(r"<param\s+name=['\"]([^'\"]+)['\"]>([\s\S]*)$", re.DOTALL)
 
 
 def _param_value(raw: str) -> str:
@@ -289,10 +287,11 @@ class MiniCPM5Detector(BaseFormatDetector):
 
         # Invariant
         # The text is a prefix of what `detect_and_parse` returns for the finished
-        # block: same order, same separators, same value normalization. A value still
-        # arriving is spelled without its closing quote; a value whose type makes its
-        # text differ from its JSON waits until it is complete, so a reader that
-        # concatenates the chunks holds exactly the arguments the call ends with.
+        # block: same order, same separators, same value normalization. Only a param
+        # whose `</param>` has arrived is spelled here. A body still arriving is not:
+        # its text can still change -- a CDATA wrapper comes off only once complete --
+        # and a reader that concatenates the chunks would then hold arguments the call
+        # never ends with.
         """
         pieces = ["{"]
         separator = ""
@@ -312,17 +311,6 @@ class MiniCPM5Detector(BaseFormatDetector):
             )
             separator = ", "
             cursor = match.end()
-        open_match = _OPEN_PARAM_REGEX.search(block, cursor)
-        if open_match:
-            key = open_match.group(1).strip()
-            arg_type = get_argument_type(func_name, key, name_to_tool)
-            if arg_type is None or arg_type == "string":
-                spelled = json.dumps(_param_value(open_match.group(2)), ensure_ascii=False)
-                # No closing quote: the value is still growing.
-                pieces.append(
-                    "%s%s: %s"
-                    % (separator, json.dumps(key, ensure_ascii=False), spelled[:-1])
-                )
         return "".join(pieces)
 
     def _stream_open_block(self, block: str, tools: List[Tool], all_calls: List) -> None:
