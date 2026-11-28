@@ -147,6 +147,24 @@ def _tape_digest(token_ids):
     return hashlib.sha256(array("q", token_ids).tobytes()).digest()
 
 
+_MASKS_BLOCK = 256
+
+
+def _block_digests(token_ids, covered):
+    """One digest per block of the prefix a stored table can be trusted over.
+
+    A table belongs to a token prefix, but not to one digest of it: a tape grows
+    at its end, and the tokens a request holds at the end of a stored prefix are
+    its own closing marker rather than the ones the next turn puts there. One
+    digest per block keeps every block the two tapes share, so a grown tape
+    inherits its history instead of starting clean.
+    """
+    return [
+        _tape_digest(token_ids[start : min(start + _MASKS_BLOCK, covered)]).hex()
+        for start in range(0, covered, _MASKS_BLOCK)
+    ]
+
+
 def _view_key(drops):
     """One view named by exactly the spans it hides; the empty name is the clean view."""
     return ",".join(f"{low}-{high}" for low, high in sorted(drops))
@@ -197,13 +215,28 @@ def _load_masks(view_dir, session, token_ids):
         header = json.loads(blob[len(_MASKS_HEADER) : end])
         masks = array("H")
         masks.frombytes(blob[end + 1 :])
-        digest = bytes.fromhex(header["digest"])
+        blocks = [str(digest) for digest in header["blocks"]]
         views = {str(key): int(value) for key, value in header["views"].items()}
         tail = int(header["tail"])
     except (ValueError, KeyError, TypeError, AttributeError):
         return empty
-    if len(masks) > len(token_ids) or _tape_digest(token_ids[: len(masks)]) != digest:
+    if len(masks) > len(token_ids):
         return empty
+    # Keep every block the two tapes really share. The tail of a stored prefix
+    # is a turn's own closing marker, and appending the next turn moves it, so a
+    # digest over the whole prefix failed on every request and the table was
+    # rebuilt as the clean view each time.
+    kept = 0
+    for index, digest in enumerate(blocks):
+        start = index * _MASKS_BLOCK
+        stop = min(start + _MASKS_BLOCK, len(masks))
+        if stop <= start or _tape_digest(token_ids[start:stop]).hex() != digest:
+            break
+        kept = stop
+    if kept == 0:
+        return empty
+    if kept < len(masks):
+        del masks[kept:]
     return views, masks, tail
 
 
@@ -211,7 +244,7 @@ def _store_masks(view_dir, session, token_ids, views, masks, tail):
     """Replace this session's masks with one covering ``token_ids[:len(masks)]``."""
     path = _masks_path(view_dir, session)
     header = {
-        "digest": _tape_digest(token_ids[: len(masks)]).hex(),
+        "blocks": _block_digests(token_ids, len(masks)),
         "tail": tail,
         "views": views,
     }
@@ -386,9 +419,6 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         # A session this long has outlived its view table; its pairs are re-keyed
         # from the clean view rather than refused.
         views, masks, tail = {}, array("H"), 0
-    covered = len(masks)
-    if covered < len(token_ids):
-        masks.extend(array("H", [tail]) * (len(token_ids) - covered))
     view_key = _view_key(drops)
     if view_key:
         ordinal = views.get(view_key)
@@ -397,6 +427,15 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             views[view_key] = ordinal
     else:
         ordinal = 0
+    covered = len(masks)
+    if covered < len(token_ids):
+        # A tape covered for the first time is being computed now, under this
+        # request's view. Filling it from the empty table's tail keyed every
+        # position as the clean view, so the pair a key carries collapsed to the
+        # token alone and two views became one. A position added to a tape that
+        # already holds a table was generated under the tail, so it keeps that.
+        fill = ordinal if covered == 0 else tail
+        masks.extend(array("H", [fill]) * (len(token_ids) - covered))
     _store_masks(view_dir, session, token_ids, views, masks, ordinal)
     masked_tokens = sum(hi - lo for lo, hi in drops)
     unmasked_tokens = len(token_ids) - masked_tokens
