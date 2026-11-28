@@ -1205,7 +1205,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # The key is the view: a masked position is encoded out of the
         # token-id space, so a full view never matches a masked tape and
         # two requests share a prefix only where their masks agree.
-        token_ids = gongga_key_tokens(req, token_ids)
+        token_ids = self.gongga_keys(req, token_ids)
 
         if self.disable:
             if is_finished:
@@ -1238,16 +1238,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
-
-        import os as _os
-
-        if _os.environ.get("KVMASK_LEDGER_DEBUG"):
-            print(
-                f"KGCHECK rid={req.rid} finished={is_finished} "
-                f"tokens={len(token_ids)} prev={insert_params.prev_prefix_len} "
-                f"inserted={insert_params.inserted_len} effective={effective_cache_len}",
-                flush=True,
-            )
 
         radix_key = RadixKey(
             token_ids[:effective_cache_len],
@@ -1306,7 +1296,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
         prompt_key = RadixKey(
-            gongga_key_tokens(req, req.origin_input_ids),
+            self.gongga_keys(req, req.origin_input_ids),
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
@@ -2031,7 +2021,6 @@ class UnifiedRadixCache(BasePrefixCache):
             req.kv.memory_sparse_protected_end = (
                 req.kv.memory_sparse_private_end + resident.numel()
             )
-            req.skip_radix_cache_insert = True
         record_load(req, canonical_host_indices, device_indices, keep)
 
         pending = _OngoingLoadBack(
@@ -4145,6 +4134,66 @@ class UnifiedRadixCache(BasePrefixCache):
         if data.host_value is not None:
             return "host"
         return "evicted"
+
+    def gongga_keys(self, req: Req, token_ids) -> list[int]:
+        """Each position's cache key: the pair the tree already holds, or this
+        request's own mask for a position it is the first to cover.
+
+        # Invariant
+
+        A token's mask is fixed when the token is generated, and forgetting an
+        older block later is expressed in the masks of the tokens added after it
+        -- an old token's pair does not change. So a position the tree still
+        holds keeps the key it was written with, and re-deriving that key from
+        the ranges this request happens to declare now would give one position
+        two keys, splitting the branch that holds its KV.
+
+        The lookup is per position but the walk up a branch is per node: runs of
+        positions share a node, so the offsets are resolved once per node rather
+        than once per position.
+        """
+        from sglang.srt.layers.attention.gongga_prefill import (
+            MASKED_KEY_BASE,
+            _drops as gongga_drops,
+        )
+
+        drops = sorted(gongga_drops(req) or ())
+        spans = self.gongga_positions.get(req.extra_key, {})
+        starts: dict[int, Optional[int]] = {}
+        keys: list[int] = []
+        drop_at = 0
+        for position, token in enumerate(token_ids):
+            node_id = spans.get(position)
+            if node_id is not None:
+                start = starts.get(node_id)
+                if start is None and node_id not in starts:
+                    start = self._gongga_node_start(node_id)
+                    starts[node_id] = start
+                if start is not None:
+                    node = self.tree_core.node_by_id(node_id)
+                    offset = position - start
+                    if offset < len(node.key.token_ids):
+                        keys.append(int(node.key.token_ids[offset]))
+                        continue
+            while drop_at < len(drops) and drops[drop_at][1] <= position:
+                drop_at += 1
+            masked = drop_at < len(drops) and drops[drop_at][0] <= position
+            keys.append(int(token) + (MASKED_KEY_BASE if masked else 0))
+        return keys
+
+    def _gongga_node_start(self, node_id: int) -> Optional[int]:
+        """The tape position a node's key starts at, from the branch above it."""
+        try:
+            node = self.tree_core.node_by_id(node_id)
+        except (KeyError, IndexError):
+            return None
+        start = 0
+        while node is not None and node.parent is not None:
+            if node.key is None:
+                return None
+            start += len(node.key.token_ids)
+            node = node.parent
+        return start - len(self.tree_core.node_by_id(node_id).key.token_ids)
 
     def gongga_holder(self, extra_key: Any, position: int) -> Optional[tuple[Any, int]]:
         """The node that covers one tape position right now, and the offset in it.

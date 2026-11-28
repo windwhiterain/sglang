@@ -210,7 +210,14 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
-    token_ids = gongga_key_tokens(req, token_ids)
+    # The pair a position was written with is the key the tree holds it
+    # under; only positions this request is the first to cover take its own
+    # ranges.
+    token_ids = (
+        tree_cache.gongga_keys(req, token_ids)
+        if hasattr(tree_cache, "gongga_keys")
+        else gongga_key_tokens(req, token_ids)
+    )
     return RadixKey(
         token_ids=token_ids,
         extra_key=req.extra_key,
