@@ -879,6 +879,8 @@ class PrefillAdder:
         if not no_token and self.rem_mamba_slots is not None:
             no_token = self.rem_mamba_slots <= 0
         if no_token:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG ntgate budget_state:1 rid={req.rid}", flush=True)
             return AddReqResult.NO_TOKEN
 
         if self.rem_input_tokens <= 0:
@@ -1102,6 +1104,8 @@ class PrefillAdder:
         _rem_tokens = self._get_dllm_remain_tokens(req)
 
         if _rem_tokens <= 0:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG ntgate add_dllm_staging_req:2 rid={req.rid}", flush=True)
             return AddReqResult.NO_TOKEN
 
         # Truncate input length to available tokens and update request metadata
@@ -1121,6 +1125,8 @@ class PrefillAdder:
                 and not req.is_dllm_prefill()
             )
         ) and cand_extend_input_len > _rem_tokens:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG ntgate add_dllm_staging_req:3 rid={req.rid}", flush=True)
             return AddReqResult.NO_TOKEN
         truncated = cand_extend_input_len > _rem_tokens
         new_len = min(cand_extend_input_len, _rem_tokens)
@@ -1286,6 +1292,8 @@ class PrefillAdder:
             chunk_limit=self.rem_chunk_tokens,
         )
         if not fits:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG ntgate add_one_req_ignore_eos:4 rid={req.rid}", flush=True)
             return AddReqResult.NO_TOKEN
 
         def add_req_state(r, insert_sort=False):
@@ -1332,6 +1340,8 @@ class PrefillAdder:
                 min_free_tokens = cur_rem_tokens + tokens_freed - tokens_left * bs
                 # reserve tokens for corner cases
                 if min_free_tokens <= IGNORE_EOS_RESERVE_TOKENS * bs:
+                    if os.environ.get("KVMASK_SCHED_DEBUG"):
+                        print(f"KDBG ntgate add_req_state:5 rid={req.rid}", flush=True)
                     return AddReqResult.NO_TOKEN
                 tokens_freed += tokens_occupied
 
@@ -1513,6 +1523,8 @@ class PrefillAdder:
                     and self.tree_cache.buffer_pipeline is not None
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(f"KDBG ntgate _add_one_req_inner:6 rid={req.rid}", flush=True)
                 return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
@@ -1610,6 +1622,8 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
+                        if os.environ.get("KVMASK_SCHED_DEBUG"):
+                            print(f"KDBG ntgate _add_one_req_inner:7 rid={req.rid}", flush=True)
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
                     loaded = self.tree_cache.init_load_back(
@@ -1764,33 +1778,44 @@ class PrefillAdder:
             swa_host_hit_length=swa_host_hit_length,
             chunk_limit=chunk_limit,
         )
-        if not can_admit and getattr(req, "_gongga_nofit", 0) >= 3:
-            # A refusal is retried every step, which is right while something running can
-            # free its KV. A reservation larger than the pool never becomes admissible,
-            # and the retry then spins with the request unanswered (measured: 4122 needed
-            # against 1750 freeable, no answer). The third refusal means the reservation
-            # itself is the problem: keep the input and cut the answer's room to fit.
-            excess = total_tokens - int(self.memory_budget.remaining_total) + 1
-            spare = req.sampling_params.max_new_tokens - excess
-            if excess > 0 and spare >= 1:
-                if os.environ.get("KVMASK_SCHED_DEBUG"):
-                    print(
-                        f"KDBG trim rid={req.rid} "
-                        f"max_new={req.sampling_params.max_new_tokens} -> {spare} "
-                        f"total={total_tokens} "
-                        f"remaining={int(self.memory_budget.remaining_total)}",
-                        flush=True,
-                    )
-                req.sampling_params.max_new_tokens = spare
-                req._gongga_nofit = 0
-                can_admit, chunk_tokens_limit = self._check_prefill_budget(
-                    req,
-                    extend_input_len=visible_extend_len(req, prefix_len, extend_len),
-                    total_tokens=total_tokens - excess,
-                    swa_host_hit_length=swa_host_hit_length,
-                    chunk_limit=chunk_limit,
-                )
         if not can_admit:
+            # A refusal is retried every step, which is right while something running can
+            # free its KV. A reservation larger than the room never becomes admissible, and
+            # the retry then spins with the request unanswered (measured: 4122 needed against
+            # 1750 freeable, no answer for minutes). Counting here, at the gate that refuses,
+            # keeps the count honest; past the first three the reservation is the problem, so
+            # keep the input and cut the answer's room until it fits.
+            refusals = getattr(req, "_gongga_nofit", 0) + 1
+            req._gongga_nofit = refusals
+            if refusals >= 3:
+                for _ in range(3):
+                    excess = total_tokens - int(self.memory_budget.remaining_total) + 1
+                    spare = req.sampling_params.max_new_tokens - excess
+                    if excess <= 0 or spare < 1:
+                        break
+                    if os.environ.get("KVMASK_SCHED_DEBUG"):
+                        print(
+                            f"KDBG trim rid={req.rid} "
+                            f"max_new={req.sampling_params.max_new_tokens} -> {spare} "
+                            f"total={total_tokens} "
+                            f"remaining={int(self.memory_budget.remaining_total)}",
+                            flush=True,
+                        )
+                    req.sampling_params.max_new_tokens = spare
+                    total_tokens -= excess
+                    can_admit, chunk_tokens_limit = self._check_prefill_budget(
+                        req,
+                        extend_input_len=visible_extend_len(req, prefix_len, extend_len),
+                        total_tokens=total_tokens,
+                        swa_host_hit_length=swa_host_hit_length,
+                        chunk_limit=chunk_limit,
+                    )
+                    if can_admit:
+                        req._gongga_nofit = 0
+                        break
+        if not can_admit:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(f"KDBG ntgate _select_prefill_admission_inner:8 rid={req.rid}", flush=True)
             return AddReqResult.NO_TOKEN
 
         # Without chunking, allow the first request even above the input cap.

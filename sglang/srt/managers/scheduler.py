@@ -2748,6 +2748,25 @@ class Scheduler(
             )
             max_new_tokens = 0
 
+        # The pool's total is not the room this request will get. What a running request
+        # or this session's own prefix already holds is neither available nor evictable,
+        # so a reservation sized against the total can never be admitted -- and the
+        # scheduler then retries it every step with the request unanswered (measured:
+        # 4122 needed against 1750 freeable, forever). Size it by what is freeable now.
+        freeable = (
+            self.token_to_kv_pool_allocator.available_size()
+            + self.tree_cache.evictable_size()
+        )
+        room = freeable - visible_extend_len(req, 0, input_len) - self.page_size - 1
+        if 0 < room < max_new_tokens:
+            if _kdbg:
+                print(
+                    f"KDBG init_req room rid={req.rid} max_new={max_new_tokens} -> {room} "
+                    f"freeable={freeable}",
+                    flush=True,
+                )
+            max_new_tokens = room
+
         req.sampling_params.max_new_tokens = max(0, max_new_tokens)
         if _kdbg:
             print(
@@ -4227,6 +4246,9 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        # The request the adder refused for want of room, if any: with nothing running
+        # that refusal is permanent, and it must be answered rather than retried.
+        refused: Optional[Req] = None
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4305,6 +4327,7 @@ class Scheduler(
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
+                    refused = req
                     # Set batch_is_full after making sure there are requests that can be served
                     running_batch.batch_is_full = len(adder.can_run_list) > 0 or (
                         not running_batch.is_empty()
@@ -4336,6 +4359,31 @@ class Scheduler(
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+            # Nothing running, nothing chunked and nothing admitted: no later step frees
+            # a token, so a refusal here repeats forever and the turn never ends
+            # (measured: 4193 tokens needed against 68 freeable, minutes of 100% CPU).
+            # The pool is held by state this request cannot release, so say so.
+            if refused is not None and running_batch.is_empty() and self.chunked_req is None:
+                freeable = (
+                    self.token_to_kv_pool_allocator.available_size()
+                    + self.tree_cache.evictable_size()
+                )
+                message = (
+                    "the KV pool cannot hold this request: it needs "
+                    f"{len(refused.full_untruncated_fill_ids) - refused.prefix_len} tokens "
+                    f"for its input and only {freeable} can be freed"
+                )
+                abort = _make_abort_req(
+                    refused,
+                    finished_reason={
+                        "type": "abort",
+                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                        "message": message,
+                    },
+                )
+                refused.time_stats.trace_ctx.abort(abort_info=abort.finished_reason)
+                self.send_abort_output(abort, refused)
+                self.waiting_queue = [x for x in self.waiting_queue if x is not refused]
             return None, running_batch
 
         can_run_set = set(can_run_list)
