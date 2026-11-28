@@ -4176,8 +4176,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     # moved when the node was split, so a negative offset is a
                     # position it does not hold, not one it holds backwards.
                     if 0 <= offset < len(node.key.token_ids):
-                        keys.append(int(node.key.token_ids[offset]))
-                        continue
+                        stored = int(node.key.token_ids[offset])
+                        # The stored pair is only this position s pair if it
+                        # carries this position s token: a node whose id outlived
+                        # its branch, or a position a split moved, would otherwise
+                        # hand the request another branch s slot and the release
+                        # would free what that branch still owns.
+                        if stored & ((1 << 40) - 1) == int(token):
+                            keys.append(stored)
+                            continue
             while drop_at < len(drops) and drops[drop_at][1] <= position:
                 drop_at += 1
             masked = drop_at < len(drops) and drops[drop_at][0] <= position
