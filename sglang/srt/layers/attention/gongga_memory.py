@@ -386,9 +386,12 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         # A session this long has outlived its view table; its pairs are re-keyed
         # from the clean view rather than refused.
         views, masks, tail = {}, array("H"), 0
-    covered = len(masks)
-    if covered < len(token_ids):
-        masks.extend(array("H", [tail]) * (len(token_ids) - covered))
+    # The ordinal of this request's own view comes first: the positions this request
+    # prefills were computed under *this* mask, and a position is keyed by the mask it
+    # was generated under. Filling them with the ordinal loaded from the last request
+    # keyed every new position one view behind, so a later request whose view is that
+    # previous one could match a prefix whose KV was computed with other tokens
+    # visible -- the engine then attends over KV that belongs to another view.
     view_key = _view_key(drops)
     if view_key:
         ordinal = views.get(view_key)
@@ -397,6 +400,9 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             views[view_key] = ordinal
     else:
         ordinal = 0
+    covered = len(masks)
+    if covered < len(token_ids):
+        masks.extend(array("H", [ordinal]) * (len(token_ids) - covered))
     _store_masks(view_dir, session, token_ids, views, masks, ordinal)
     masked_tokens = sum(hi - lo for lo, hi in drops)
     unmasked_tokens = len(token_ids) - masked_tokens
@@ -470,6 +476,10 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         "masks": _rle(masks),
         "masks_tail": ordinal,
     }
+    if os.environ.get("KVMASK_DUMP_PROMPT"):
+        # The exact text this request prefills, so a wrong view can be diffed against
+        # the transcript instead of argued about. Off by default: it is the tape.
+        view["prompt"] = prompt
     view_dir.mkdir(parents=True, exist_ok=True)
     temporary = view_dir / f".{request_id}.tmp"
     target = view_dir / f"{request_id}.json"
