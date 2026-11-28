@@ -1448,16 +1448,40 @@ class PrefillAdder:
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
             return self.add_one_req_ignore_eos(req)
 
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        from sglang.srt.layers.attention.gongga_prefill import (
+            visible_extend_len,
+        )
+
+        # The pool holds what it holds. Nothing running, nothing admitted and nothing
+        # chunked is the case where no later step frees a token, so a refusal here
+        # repeats every step and the scheduler spins forever instead of answering. Fit
+        # the answer's reservation to the room that is really freeable; an answer cut
+        # short is reported as cut, which a caller already handles.
+        if (
+            not self.can_run_list
+            and (self.running_batch is None or not self.running_batch.reqs)
+            and not has_chunked_req
+        ):
+            room = int(self.memory_budget.remaining_total)
+            visible = visible_extend_len(req, req.prefix_len, cand_extend_input_len)
+            fits = room - visible - self.per_req_token_overhead - 1
+            if 0 < fits < req.sampling_params.max_new_tokens:
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        f"KDBG trim rid={req.rid} "
+                        f"max_new={req.sampling_params.max_new_tokens} -> {fits} "
+                        f"room={room} visible={visible}",
+                        flush=True,
+                    )
+                req.sampling_params.max_new_tokens = fits
+
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
         # _update_prefill_budget also deducts.
         max_new = min(
             max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
             CLIP_MAX_NEW_TOKENS,
-        )
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
         )
 
         # This budget counts KV slots, and a masked position owns none.
