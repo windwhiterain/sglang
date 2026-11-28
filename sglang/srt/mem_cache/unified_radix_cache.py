@@ -1239,6 +1239,16 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        import os as _os
+
+        if _os.environ.get("KVMASK_LEDGER_DEBUG"):
+            print(
+                f"KGCHECK rid={req.rid} finished={is_finished} "
+                f"tokens={len(token_ids)} prev={insert_params.prev_prefix_len} "
+                f"inserted={insert_params.inserted_len} effective={effective_cache_len}",
+                flush=True,
+            )
+
         radix_key = RadixKey(
             token_ids[:effective_cache_len],
             req.extra_key,
@@ -1353,6 +1363,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Update req fields
         req.kv.cache_protected_len = len(new_indices)
+        # A masked view's prefix is not on the node's path -- it is the request's
+        # private vector -- yet the insert wrote those slots into the node it
+        # ended on. The protected length is what the release trusts when it
+        # decides which slots are still the request's: if it stops short of that
+        # prefix, the release hands the pool back slots the tree still owns, and
+        # the pool check reads the difference as a leak.
+        if req.kv.memory_sparse_private_end > req.kv.cache_protected_len:
+            req.kv.cache_protected_len = min(
+                req.kv.memory_sparse_private_end, page_aligned_len
+            )
         req.last_node = new_last_node
         self.gongga_register_positions(
             req.extra_key, insert_params.prev_prefix_len, page_aligned_len, new_last_node
