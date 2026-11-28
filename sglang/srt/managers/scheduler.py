@@ -4364,14 +4364,35 @@ class Scheduler(
             # (measured: 4193 tokens needed against 68 freeable, minutes of 100% CPU).
             # The pool is held by state this request cannot release, so say so.
             if refused is not None and running_batch.is_empty() and self.chunked_req is None:
+                # A request refused after its load-back has already allocated the rows that
+                # load brought back; nothing frees them once the request is dropped, and
+                # enough of them exhaust the pool for every later request (measured:
+                # full_evictable 19 against ~21k held, a 465-token request refused).
+                sparse = getattr(refused, "gongga_sparse_prefix", None)
+                private_end = getattr(refused.kv, "memory_sparse_private_end", 0)
+                if sparse is not None and private_end > refused.prefix_len:
+                    owned = sparse[: private_end - refused.prefix_len]
+                    owned = owned[owned != 0]
+                    if owned.numel():
+                        self.token_to_kv_pool_allocator.free(owned)
+                    refused.gongga_sparse_prefix = None
                 freeable = (
                     self.token_to_kv_pool_allocator.available_size()
                     + self.tree_cache.evictable_size()
                 )
+                needs = (
+                    len(refused.full_untruncated_fill_ids)
+                    - refused.prefix_len
+                    + self.page_size
+                )
+                if freeable > needs:
+                    # The pool can hold it: this refusal is transient -- rows are still
+                    # being released or evicted -- and the next step admits it. Only a
+                    # request the pool could not hold even empty is given up on.
+                    return None, running_batch
                 message = (
                     "the KV pool cannot hold this request: it needs "
-                    f"{len(refused.full_untruncated_fill_ids) - refused.prefix_len} tokens "
-                    f"for its input and only {freeable} can be freed"
+                    f"{needs} tokens and only {freeable} can be freed"
                 )
                 abort = _make_abort_req(
                     refused,
