@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from array import array
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, cast
 
@@ -265,6 +266,31 @@ def match_kv_cache(
     )
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
+
+    # gongga: how much of the tape past the matched prefix this tree can still
+    # name by position. That is the number a restore of offloaded KV depends on,
+    # and it is not the same as the match: the match stops where the key path
+    # diverges, and these are the positions reachable anyway.
+    if os.environ.get("KVMASK_POS_DEBUG"):
+        found = sum(
+            1
+            for position in range(req.num_matched_prefix_tokens, len(token_ids))
+            if tree_cache.gongga_slot_at(req.extra_key, position, int(token_ids[position]))
+            is not None
+        )
+        registered = len(tree_cache.gongga_positions.get(req.extra_key, {}))
+        states: dict[str, int] = {}
+        for position in range(req.num_matched_prefix_tokens, len(token_ids)):
+            word = tree_cache.gongga_position_state(
+                req.extra_key, position, int(token_ids[position])
+            )
+            states[word] = states.get(word, 0) + 1
+        print(
+            f"KGPOS rid={req.rid} matched={req.num_matched_prefix_tokens} "
+            f"tape={len(token_ids)} registered={registered} reachable={found} "
+            f"states={states}",
+            flush=True,
+        )
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
