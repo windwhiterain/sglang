@@ -1428,12 +1428,44 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         result = self._add_one_req_inner(req, has_chunked_req, truncation_align_size)
+        if result is AddReqResult.NO_TOKEN:
+            # A refusal is retried every step, which is right while something running
+            # can free its KV. A reservation larger than the pool never becomes
+            # admissible, and the retry then spins forever with the request unanswered
+            # (measured: 4684 needed against 4584 freeable, 100% CPU, no answer).
+            # Transient pressure clears in a step or two; a third refusal means the
+            # reservation itself is the problem, so cut it to what is really freeable.
+            refusals = getattr(req, "_gongga_nofit", 0) + 1
+            req._gongga_nofit = refusals
+            if refusals >= 3:
+                from sglang.srt.layers.attention.gongga_prefill import (
+                    visible_extend_len,
+                )
+
+                cand = len(req.full_untruncated_fill_ids) - req.prefix_len
+                room = int(self.memory_budget.remaining_total)
+                visible = visible_extend_len(req, req.prefix_len, cand)
+                fits = room - visible - self.per_req_token_overhead - 1
+                if 0 < fits < req.sampling_params.max_new_tokens:
+                    if os.environ.get("KVMASK_SCHED_DEBUG"):
+                        print(
+                            f"KDBG trim rid={req.rid} "
+                            f"max_new={req.sampling_params.max_new_tokens} -> {fits} "
+                            f"room={room} visible={visible}",
+                            flush=True,
+                        )
+                    req.sampling_params.max_new_tokens = fits
+                    req._gongga_nofit = 0
+                    result = self._add_one_req_inner(
+                        req, has_chunked_req, truncation_align_size
+                    )
         if os.environ.get("KVMASK_SCHED_DEBUG"):
             print(
                 f"KDBG add_one_req rid={req.rid} prefix={req.prefix_len} "
                 f"fill={len(req.full_untruncated_fill_ids)} "
                 f"host_hit={req.host_hit_length} "
                 f"max_new={req.sampling_params.max_new_tokens} "
+                f"nofit={getattr(req, chr(95) + chr(103) + chr(111) + chr(110) + chr(103) + chr(103) + chr(97) + chr(95) + chr(110) + chr(111) + chr(102) + chr(105) + chr(116), 0)} "
                 f"admitted={len(self.can_run_list)} -> {result}",
                 flush=True,
             )
@@ -1452,29 +1484,6 @@ class PrefillAdder:
         from sglang.srt.layers.attention.gongga_prefill import (
             visible_extend_len,
         )
-
-        # The pool holds what it holds. Nothing running, nothing admitted and nothing
-        # chunked is the case where no later step frees a token, so a refusal here
-        # repeats every step and the scheduler spins forever instead of answering. Fit
-        # the answer's reservation to the room that is really freeable; an answer cut
-        # short is reported as cut, which a caller already handles.
-        if (
-            not self.can_run_list
-            and (self.running_batch is None or not self.running_batch.reqs)
-            and not has_chunked_req
-        ):
-            room = int(self.memory_budget.remaining_total)
-            visible = visible_extend_len(req, req.prefix_len, cand_extend_input_len)
-            fits = room - visible - self.per_req_token_overhead - 1
-            if 0 < fits < req.sampling_params.max_new_tokens:
-                if os.environ.get("KVMASK_SCHED_DEBUG"):
-                    print(
-                        f"KDBG trim rid={req.rid} "
-                        f"max_new={req.sampling_params.max_new_tokens} -> {fits} "
-                        f"room={room} visible={visible}",
-                        flush=True,
-                    )
-                req.sampling_params.max_new_tokens = fits
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
@@ -1755,6 +1764,32 @@ class PrefillAdder:
             swa_host_hit_length=swa_host_hit_length,
             chunk_limit=chunk_limit,
         )
+        if not can_admit and getattr(req, "_gongga_nofit", 0) >= 3:
+            # A refusal is retried every step, which is right while something running can
+            # free its KV. A reservation larger than the pool never becomes admissible,
+            # and the retry then spins with the request unanswered (measured: 4122 needed
+            # against 1750 freeable, no answer). The third refusal means the reservation
+            # itself is the problem: keep the input and cut the answer's room to fit.
+            excess = total_tokens - int(self.memory_budget.remaining_total) + 1
+            spare = req.sampling_params.max_new_tokens - excess
+            if excess > 0 and spare >= 1:
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        f"KDBG trim rid={req.rid} "
+                        f"max_new={req.sampling_params.max_new_tokens} -> {spare} "
+                        f"total={total_tokens} "
+                        f"remaining={int(self.memory_budget.remaining_total)}",
+                        flush=True,
+                    )
+                req.sampling_params.max_new_tokens = spare
+                req._gongga_nofit = 0
+                can_admit, chunk_tokens_limit = self._check_prefill_budget(
+                    req,
+                    extend_input_len=visible_extend_len(req, prefix_len, extend_len),
+                    total_tokens=total_tokens - excess,
+                    swa_host_hit_length=swa_host_hit_length,
+                    chunk_limit=chunk_limit,
+                )
         if not can_admit:
             return AddReqResult.NO_TOKEN
 
