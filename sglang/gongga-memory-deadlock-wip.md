@@ -243,3 +243,28 @@ step instead of reporting it.** The fix is a decision, not arithmetic:
 - make a non-running request's protected masked rows releasable.
 
 `SGLANG_REQ_WAITING_TIMEOUT=600` is the only thing that breaks the spin today.
+
+## 2026-11-28 — TTFT 20–30 s: a sparse row is never inserted (unfixed)
+
+Measured in `bench-ctn/home-16492` (diff mode, tape reached 47 030):
+
+```
+ttft_ms = 22100      tps = 51.9
+input=35840 cached=35788   (27 re-prefilled)
+input=41249 cached=35754   <- a view change drops the match back here
+input=44109 cached=35754   (8355 re-prefilled)
+input=47030 cached=35754   (11276 re-prefilled)
+```
+
+`cached` freezes at 35 754 after the view change at input 41 249 and never advances
+again, so every later request re-prefills everything past it — 8–11k tokens, which is
+where the 20–30 s goes.
+
+Cause, high confidence: a masked (sparse) request sets `skip_radix_cache_insert = True`
+(`gongga_prefill.mark_sparse_row`, and the sparse branch of `_load_back_transfers`), so
+nothing past the divergence point is ever inserted into the radix tree. Once a view
+change invalidates the cached prefix, the tree can never catch up.
+
+Next: let a sparse row be inserted with its holes. The per-position `(token, mask)` key
+already separates views; what has to be decided is what a hole position publishes, since
+`sparse_prefix` puts slot 0 (the allocator's reserved dummy) there.
