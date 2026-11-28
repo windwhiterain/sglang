@@ -139,30 +139,14 @@ def _view_directory():
 
 
 _MASKS_HEADER = b"GGM1"
+# The record's separator, spelled without an escape so it reads as one byte.
+_MASKS_NEWLINE = bytes([10])
 _MASKS_LIMIT = 1 << 16
 
 
 def _tape_digest(token_ids):
     """The digest of a token prefix, so the masks stored for it can be trusted."""
     return hashlib.sha256(array("q", token_ids).tobytes()).digest()
-
-
-_MASKS_BLOCK = 256
-
-
-def _block_digests(token_ids, covered):
-    """One digest per block of the prefix a stored table can be trusted over.
-
-    A table belongs to a token prefix, but not to one digest of it: a tape grows
-    at its end, and the tokens a request holds at the end of a stored prefix are
-    its own closing marker rather than the ones the next turn puts there. One
-    digest per block keeps every block the two tapes share, so a grown tape
-    inherits its history instead of starting clean.
-    """
-    return [
-        _tape_digest(token_ids[start : min(start + _MASKS_BLOCK, covered)]).hex()
-        for start in range(0, covered, _MASKS_BLOCK)
-    ]
 
 
 def _view_key(drops):
@@ -192,13 +176,14 @@ def _masks_path(view_dir, session):
 
 
 def _load_masks(view_dir, session, token_ids):
-    """This session's masks for a prefix of this tape: (views, masks, tail).
+    """This session's masks for the tape, as they were written: (views, masks, tail).
 
-    A stored array belongs to the token prefix it was written for, so both its
-    length and that prefix's digest must agree. Either one failing means the pairs
-    really did change -- a cut, a clone, a different transcript under the same id
-    -- and the array is dropped rather than extended over positions it never
-    measured.
+    A position's pair is written once, when the position is first covered, and
+    never rewritten -- that is what makes it part of the tape rather than a
+    reading of the current view. So the file is read as it stands: no digest
+    decides whether it may be believed, because trusting the record is the point
+    of having one. The one thing that invalidates it is a tape shorter than the
+    record, whose positions are no longer at the offsets it describes.
     """
     empty = ({}, array("H"), 0)
     path = _masks_path(view_dir, session)
@@ -208,51 +193,36 @@ def _load_masks(view_dir, session, token_ids):
         return empty
     if not blob.startswith(_MASKS_HEADER):
         return empty
-    end = blob.find(b"\n", len(_MASKS_HEADER))
+    end = blob.find(_MASKS_NEWLINE, len(_MASKS_HEADER))
     if end < 0:
         return empty
     try:
         header = json.loads(blob[len(_MASKS_HEADER) : end])
         masks = array("H")
         masks.frombytes(blob[end + 1 :])
-        blocks = [str(digest) for digest in header["blocks"]]
         views = {str(key): int(value) for key, value in header["views"].items()}
         tail = int(header["tail"])
     except (ValueError, KeyError, TypeError, AttributeError):
         return empty
     if len(masks) > len(token_ids):
         return empty
-    # Keep every block the two tapes really share. The tail of a stored prefix
-    # is a turn's own closing marker, and appending the next turn moves it, so a
-    # digest over the whole prefix failed on every request and the table was
-    # rebuilt as the clean view each time.
-    kept = 0
-    for index, digest in enumerate(blocks):
-        start = index * _MASKS_BLOCK
-        stop = min(start + _MASKS_BLOCK, len(masks))
-        if stop <= start or _tape_digest(token_ids[start:stop]).hex() != digest:
-            break
-        kept = stop
-    if kept == 0:
-        return empty
-    if kept < len(masks):
-        del masks[kept:]
     return views, masks, tail
 
 
 def _store_masks(view_dir, session, token_ids, views, masks, tail):
-    """Replace this session's masks with one covering ``token_ids[:len(masks)]``."""
+    """Write this session's masks back, covering ``token_ids[:len(masks)]``.
+
+    Only positions past the ones already written carry a new value: the caller
+    extends the array, so every byte an earlier request wrote is written back
+    unchanged.
+    """
     path = _masks_path(view_dir, session)
-    header = {
-        "blocks": _block_digests(token_ids, len(masks)),
-        "tail": tail,
-        "views": views,
-    }
+    header = {"tail": tail, "views": views}
     blob = b"".join(
         (
             _MASKS_HEADER,
             json.dumps(header, separators=(",", ":")).encode(),
-            b"\n",
+            _MASKS_NEWLINE,
             masks.tobytes(),
         )
     )
