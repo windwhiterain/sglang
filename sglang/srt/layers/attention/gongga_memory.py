@@ -100,35 +100,51 @@ def _parse_view(request):
         raise ValueError("gongga_memory must be an object")
     upto = value.get("upto_seq")
     generation = value.get("view_generation")
-    masked = value.get("masked")
+    visible = value.get("visible")
     if (
         not isinstance(upto, int)
         or upto < 0
         or not isinstance(generation, int)
         or generation < 0
-        or not isinstance(masked, list)
+        or not isinstance(visible, list)
     ):
         raise ValueError(
-            "gongga_memory needs non-negative upto_seq/view_generation and a masked list"
+            "gongga_memory needs non-negative upto_seq/view_generation and a visible list"
         )
     ranges = []
-    for block in masked:
-        if not isinstance(block, dict):
-            raise ValueError("every masked memory block must be an object")
-        memory_id = block.get("memory_id")
-        lo = block.get("start_seq")
-        hi = block.get("end_seq")
+    previous = 0
+    for span in visible:
+        if not isinstance(span, list) or len(span) != 2:
+            raise ValueError(f"invalid visible range {span!r}")
+        lo, hi = span
         if (
-            not isinstance(memory_id, str)
-            or not isinstance(lo, int)
+            not isinstance(lo, int)
             or not isinstance(hi, int)
-            or lo <= 0
+            or lo <= previous
             or hi < lo
             or hi > upto
         ):
-            raise ValueError(f"invalid masked memory block {block!r}")
-        ranges.append((memory_id, lo, hi))
+            raise ValueError(f"invalid visible range {span!r}")
+        ranges.append((lo, hi))
+        previous = hi
     return upto, generation, ranges
+
+
+def _gaps(visible, upto):
+    """The seq ranges a view hides, ascending: one gap is one memory block.
+
+    The request states only what it keeps in view, so this is the whole of the
+    mask: nothing else in the request says which positions are hidden.
+    """
+    gaps = []
+    next_seq = 1
+    for lo, hi in visible:
+        if lo > next_seq:
+            gaps.append((next_seq, lo - 1))
+        next_seq = hi + 1
+    if next_seq <= upto:
+        gaps.append((next_seq, upto))
+    return gaps
 
 
 def _view_directory():
@@ -143,7 +159,7 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         raise ValueError(
             "gongga_memory requires the Triton eager memory runtime; refusing an ordinary prompt"
         )
-    upto, generation, masked_ranges = _parse_view(request)
+    upto, generation, visible_ranges = _parse_view(request)
     view_dir = _view_directory()
     items = request.input
     if not isinstance(items, list):
@@ -272,18 +288,18 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             token_spans[seq] = span
 
     drops = set()
-    blocks = []
-    for memory_id, lo, hi in masked_ranges:
+    block_sizes = []
+    for lo, hi in _gaps(visible_ranges, upto):
         block_drops = []
         for seq in range(lo, hi + 1):
             span = token_spans.get(seq)
             if span is None:
                 if seq not in landed:
                     continue
-                raise ValueError(f"masked seq {seq} has no proven token span in {memory_id}")
+                raise ValueError(f"masked seq {seq} has no proven token span")
             block_drops.append(span)
             drops.add(span)
-        blocks.append({"memory_id": memory_id, "drops": sorted(block_drops)})
+        block_sizes.append(sorted(block_drops))
     # A position is keyed by the mask it was generated under, and that pair never
     # changes once written: a mask declared later belongs to the tokens added after
     # it, so the covered prefix keeps its own masks and only the positions past it
@@ -293,18 +309,14 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
     masked_tokens = sum(hi - lo for lo, hi in drops)
     unmasked_tokens = len(token_ids) - masked_tokens
     memory_tokens = [
-        {
-            "memory_id": block["memory_id"],
-            "tokens": sum(hi - lo for lo, hi in set(block["drops"])),
-        }
-        for block in blocks
+        sum(hi - lo for lo, hi in set(block)) for block in block_sizes
     ]
     unmasked_context = int(os.environ.get("KVMASK_UNMASKED_CONTEXT", "0"))
     requested_output = getattr(request, "max_output_tokens", None) or 0
     admission_debug = os.environ.get("KVMASK_ADMISSION_DEBUG")
     if admission_debug:
         per_seq = []
-        for memory_id, lo, hi in masked_ranges:
+        for lo, hi in _gaps(visible_ranges, upto):
             for seq in range(lo, hi + 1):
                 per_seq.append({
                     "seq": seq,
@@ -317,7 +329,7 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
             "upto": upto,
             "view_generation": generation,
             "tape": len(token_ids),
-            "masked_ranges": [list(r) for r in masked_ranges],
+            "gaps": [list(r) for r in _gaps(visible_ranges, upto)],
             "ndrops": len(drops),
             "masked_tokens": masked_tokens,
             "unmasked_tokens": unmasked_tokens,
@@ -351,7 +363,6 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         "upto_seq": upto,
         "view_generation": generation,
         "drops": sorted(drops),
-        "blocks": blocks,
         "unmasked_tokens": unmasked_tokens,
         "memory_tokens": memory_tokens,
         "cache_salt": cache_salt,

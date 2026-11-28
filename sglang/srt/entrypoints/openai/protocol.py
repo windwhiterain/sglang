@@ -231,7 +231,7 @@ class UsageInfo(BaseModel):
     gongga_unmasked_input_tokens: Optional[int] = Field(
         default=None, exclude=True
     )
-    gongga_memory_tokens: list[dict] = Field(
+    gongga_memory_tokens: list[int] = Field(
         default_factory=list, exclude=True
     )
 
