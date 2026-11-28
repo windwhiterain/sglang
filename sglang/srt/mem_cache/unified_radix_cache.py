@@ -4091,7 +4091,7 @@ class UnifiedRadixCache(BasePrefixCache):
             length = len(key)
             begin = end - length
             for position in range(max(begin, start), end):
-                session[position] = (int(node.id), position - begin)
+                session[position] = int(node.id)
             end = begin
             node = node.parent
 
@@ -4126,34 +4126,58 @@ class UnifiedRadixCache(BasePrefixCache):
             return "host"
         return "evicted"
 
+    def gongga_holder(self, extra_key: Any, position: int) -> Optional[tuple[Any, int]]:
+        """The node that covers one tape position right now, and the offset in it.
+
+        # Invariant
+
+        The offset is never stored: a split keeps the node's id and value but
+        moves its start, so an offset recorded earlier would name another
+        position -- silently, when it is still inside the shorter key. Storing
+        the position and walking up from the recorded node is exact: after a
+        split the covering node is one of its ancestors, and a node that no
+        longer holds the position answers None.
+        """
+        session = self.gongga_positions.get(extra_key)
+        if session is None:
+            return None
+        node_id = session.get(position)
+        if node_id is None:
+            return None
+        try:
+            node = self.tree_core.node_by_id(node_id)
+        except (KeyError, IndexError):
+            return None
+        chain = []
+        while node is not None and node.parent is not None:
+            chain.append(node)
+            node = node.parent
+        start = 0
+        for node in reversed(chain):
+            key = node.key.token_ids if node.key is not None else None
+            if key is None:
+                return None
+            if start <= position < start + len(key):
+                return node, position - start
+            start += len(key)
+        return None
+
     def gongga_slot_at(self, extra_key: Any, position: int, token: int) -> Optional[int]:
         """The device slot this tree still holds for one tape position, or None.
 
         # Invariant
 
         A hit is a slot this tree owns for the same token at the same position.
-        The entry is validated on every read -- the node is still in the arena,
-        the offset is inside its key, the token at that offset is the one asked
-        for, and the slot is not the sink -- so an entry an eviction left behind
-        is reported as a miss rather than handing out a slot the pool has since
-        given to another request.
+        The entry is validated on every read -- the node still covers the
+        position, the token there is the one asked for, and the slot is not the
+        sink -- so an entry an eviction left behind is reported as a miss rather
+        than handing out a slot the pool has since given to another request.
         """
-        session = self.gongga_positions.get(extra_key)
-        if session is None:
+        holder = self.gongga_holder(extra_key, position)
+        if holder is None:
             return None
-        entry = session.get(position)
-        if entry is None:
-            return None
-        node_id, offset = entry
-        try:
-            node = self.tree_core.node_by_id(node_id)
-        except (KeyError, IndexError):
-            return None
-        if node is None or node.key is None:
-            return None
+        node, offset = holder
         key = node.key.token_ids
-        if offset >= len(key):
-            return None
         if (int(key[offset]) >> 20) & 0xFFFFF != token:
             return None
         value = node.component_data[BASE_COMPONENT_TYPE].value
@@ -4161,6 +4185,30 @@ class UnifiedRadixCache(BasePrefixCache):
             return None
         slot = int(value[offset])
         return None if slot == 0 else slot
+
+    def gongga_position_state(self, extra_key: Any, position: int, token: int) -> str:
+        """Why a tape position is or is not usable from the tree, as one word.
+
+        A probe, not a path: it names the reason a read failed so a run can say
+        whether the KV is absent, offloaded, a hole, or under another token.
+        """
+        if extra_key not in self.gongga_positions:
+            return "unregistered"
+        if position not in self.gongga_positions[extra_key]:
+            return "unregistered"
+        holder = self.gongga_holder(extra_key, position)
+        if holder is None:
+            return "stale"
+        node, offset = holder
+        key = node.key.token_ids
+        if (int(key[offset]) >> 20) & 0xFFFFF != token:
+            return "other_token"
+        data = node.component_data[BASE_COMPONENT_TYPE]
+        if data.value is not None and offset < len(data.value):
+            return "device" if int(data.value[offset]) != 0 else "sink"
+        if data.host_value is not None:
+            return "host"
+        return "evicted"
 
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         root = self.root_node_handle(req.extra_key)
