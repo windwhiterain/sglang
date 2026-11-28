@@ -1359,9 +1359,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # decides which slots are still the request's: if it stops short of that
         # prefix, the release hands the pool back slots the tree still owns, and
         # the pool check reads the difference as a leak.
-        if req.kv.memory_sparse_private_end > req.kv.cache_protected_len:
+        if req.kv.memory_sparse_protected_end > req.kv.cache_protected_len:
             req.kv.cache_protected_len = min(
-                req.kv.memory_sparse_private_end, page_aligned_len
+                req.kv.memory_sparse_protected_end, page_aligned_len
             )
         req.last_node = new_last_node
         self.gongga_register_positions(
@@ -4172,7 +4172,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 if start is not None:
                     node = self.tree_core.node_by_id(node_id)
                     offset = position - start
-                    if offset < len(node.key.token_ids):
+                    # A node may start after this position: the branch above it
+                    # moved when the node was split, so a negative offset is a
+                    # position it does not hold, not one it holds backwards.
+                    if 0 <= offset < len(node.key.token_ids):
                         keys.append(int(node.key.token_ids[offset]))
                         continue
             while drop_at < len(drops) and drops[drop_at][1] <= position:
