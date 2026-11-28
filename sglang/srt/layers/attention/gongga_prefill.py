@@ -45,26 +45,14 @@ def _view(req):
 
 
 def _masks(req):
-    """The mask each position of this request's tape was generated under, or None.
+    """There is no second record of a position's pair.
 
-    A position already in the tape keeps the ordinal it was recorded with, so a
-    mask declared later cannot move it; the request only fills in the positions it
-    adds itself.
+    A position's (token, mask) is the cache key the tree stores it under, so the
+    only statement of a mask that exists is the tree's own key. This request says
+    which ranges it hides now; `key_tokens` reads that, and a position already in
+    the tree keeps the key it was written with.
     """
-    cached = getattr(req, "gongga_token_masks", None)
-    if cached is not None:
-        return cached or None
-    view = _view(req)
-    runs = view.get("masks") if view else None
-    if not runs:
-        req.gongga_token_masks = []
-        return None
-    masks = array("H")
-    for count, ordinal in runs:
-        masks.extend(array("H", [ordinal]) * count)
-    req.gongga_token_masks = masks
-    req.gongga_token_tail = int(view.get("masks_tail", 0) or 0)
-    return masks
+    return None
 
 
 def _emit(event):

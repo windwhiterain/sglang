@@ -138,99 +138,6 @@ def _view_directory():
     return Path(view_dir)
 
 
-_MASKS_HEADER = b"GGM1"
-# The record's separator, spelled without an escape so it reads as one byte.
-_MASKS_NEWLINE = bytes([10])
-_MASKS_LIMIT = 1 << 16
-
-
-def _tape_digest(token_ids):
-    """The digest of a token prefix, so the masks stored for it can be trusted."""
-    return hashlib.sha256(array("q", token_ids).tobytes()).digest()
-
-
-def _view_key(drops):
-    """One view named by exactly the spans it hides; the empty name is the clean view."""
-    return ",".join(f"{low}-{high}" for low, high in sorted(drops))
-
-
-def _rle(masks):
-    """A masks array as (count, ordinal) runs, which a tape holds few of."""
-    runs = []
-    for ordinal in masks:
-        if runs and runs[-1][1] == ordinal:
-            runs[-1][0] += 1
-        else:
-            runs.append([1, ordinal])
-    return runs
-
-
-def _masks_path(view_dir, session):
-    if not isinstance(session, str) or not session:
-        raise ValueError(
-            "gongga_memory requires the request to name its session (extra_key): "
-            "the mask a position was keyed under is that session's own history, "
-            "and two sessions must never read one another's"
-        )
-    return view_dir / f"{session}.masks"
-
-
-def _load_masks(view_dir, session, token_ids):
-    """This session's masks for the tape, as they were written: (views, masks, tail).
-
-    A position's pair is written once, when the position is first covered, and
-    never rewritten -- that is what makes it part of the tape rather than a
-    reading of the current view. So the file is read as it stands: no digest
-    decides whether it may be believed, because trusting the record is the point
-    of having one. The one thing that invalidates it is a tape shorter than the
-    record, whose positions are no longer at the offsets it describes.
-    """
-    empty = ({}, array("H"), 0)
-    path = _masks_path(view_dir, session)
-    try:
-        blob = path.read_bytes()
-    except FileNotFoundError:
-        return empty
-    if not blob.startswith(_MASKS_HEADER):
-        return empty
-    end = blob.find(_MASKS_NEWLINE, len(_MASKS_HEADER))
-    if end < 0:
-        return empty
-    try:
-        header = json.loads(blob[len(_MASKS_HEADER) : end])
-        masks = array("H")
-        masks.frombytes(blob[end + 1 :])
-        views = {str(key): int(value) for key, value in header["views"].items()}
-        tail = int(header["tail"])
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return empty
-    if len(masks) > len(token_ids):
-        return empty
-    return views, masks, tail
-
-
-def _store_masks(view_dir, session, token_ids, views, masks, tail):
-    """Write this session's masks back, covering ``token_ids[:len(masks)]``.
-
-    Only positions past the ones already written carry a new value: the caller
-    extends the array, so every byte an earlier request wrote is written back
-    unchanged.
-    """
-    path = _masks_path(view_dir, session)
-    header = {"tail": tail, "views": views}
-    blob = b"".join(
-        (
-            _MASKS_HEADER,
-            json.dumps(header, separators=(",", ":")).encode(),
-            _MASKS_NEWLINE,
-            masks.tobytes(),
-        )
-    )
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(blob)
-    temporary.replace(path)
-
-
 async def prepare_memory_view(request, processed_messages, tokenizer, render_again):
     if os.environ.get("KVMASK_MEMORY_RUNTIME") != "triton-eager":
         raise ValueError(
@@ -383,30 +290,6 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
     # are filled in. Deriving the whole array from this request's ranges (what the
     # key used to do) rewrote the keys of positions already hashed, and the radix
     # match died where the span began.
-    session = getattr(request, "extra_key", None)
-    views, masks, tail = _load_masks(view_dir, session, token_ids)
-    if len(views) >= _MASKS_LIMIT - 1:
-        # A session this long has outlived its view table; its pairs are re-keyed
-        # from the clean view rather than refused.
-        views, masks, tail = {}, array("H"), 0
-    view_key = _view_key(drops)
-    if view_key:
-        ordinal = views.get(view_key)
-        if ordinal is None:
-            ordinal = len(views) + 1
-            views[view_key] = ordinal
-    else:
-        ordinal = 0
-    covered = len(masks)
-    if covered < len(token_ids):
-        # A tape covered for the first time is being computed now, under this
-        # request's view. Filling it from the empty table's tail keyed every
-        # position as the clean view, so the pair a key carries collapsed to the
-        # token alone and two views became one. A position added to a tape that
-        # already holds a table was generated under the tail, so it keeps that.
-        fill = ordinal if covered == 0 else tail
-        masks.extend(array("H", [fill]) * (len(token_ids) - covered))
-    _store_masks(view_dir, session, token_ids, views, masks, ordinal)
     masked_tokens = sum(hi - lo for lo, hi in drops)
     unmasked_tokens = len(token_ids) - masked_tokens
     memory_tokens = [
@@ -472,12 +355,6 @@ async def prepare_memory_view(request, processed_messages, tokenizer, render_aga
         "unmasked_tokens": unmasked_tokens,
         "memory_tokens": memory_tokens,
         "cache_salt": cache_salt,
-        # The mask each position of this tape was generated under, as runs, and the
-        # ordinal the positions this request generates will carry. The engine keys
-        # every position by its own pair, so neither value may be re-derived from
-        # this request's masked ranges.
-        "masks": _rle(masks),
-        "masks_tail": ordinal,
     }
     view_dir.mkdir(parents=True, exist_ok=True)
     temporary = view_dir / f".{request_id}.tmp"
