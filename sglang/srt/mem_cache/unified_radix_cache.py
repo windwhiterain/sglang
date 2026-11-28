@@ -4159,29 +4159,32 @@ class UnifiedRadixCache(BasePrefixCache):
 
         drops = sorted(gongga_drops(req) or ())
         spans = self.gongga_positions.get(req.extra_key, {})
-        starts: dict[int, Optional[int]] = {}
+        holders: dict[int, Optional[tuple[Any, int]]] = {}
         keys: list[int] = []
         drop_at = 0
         for position, token in enumerate(token_ids):
             node_id = spans.get(position)
             if node_id is not None:
-                start = starts.get(node_id)
-                if start is None and node_id not in starts:
-                    start = self._gongga_node_start(node_id)
-                    starts[node_id] = start
-                if start is not None:
-                    node = self.tree_core.node_by_id(node_id)
+                if node_id not in holders:
+                    # The recorded id may name a node a later split moved: the
+                    # node covering this position is then one of its ancestors,
+                    # and only the walk finds it. Answering with this request's
+                    # own mask instead would give one position two keys, split
+                    # the branch that holds its KV, and publish that branch's
+                    # slots a second time under the new node.
+                    holders[node_id] = self._gongga_covers(node_id, position)
+                holder = holders[node_id]
+                if holder is not None:
+                    node, start = holder
                     offset = position - start
-                    # A node may start after this position: the branch above it
-                    # moved when the node was split, so a negative offset is a
-                    # position it does not hold, not one it holds backwards.
-                    if 0 <= offset < len(node.key.token_ids):
-                        stored = int(node.key.token_ids[offset])
-                        # The stored pair is only this position s pair if it
-                        # carries this position s token: a node whose id outlived
-                        # its branch, or a position a split moved, would otherwise
-                        # hand the request another branch s slot and the release
-                        # would free what that branch still owns.
+                    key = node.key.token_ids
+                    if 0 <= offset < len(key):
+                        stored = int(key[offset])
+                        # The stored pair is only this position's pair if it
+                        # carries this position's token: a node whose id outlived
+                        # its branch would otherwise hand the request another
+                        # branch's slot and the release would free what that
+                        # branch still owns.
                         if stored & ((1 << 40) - 1) == int(token):
                             keys.append(stored)
                             continue
@@ -4190,20 +4193,6 @@ class UnifiedRadixCache(BasePrefixCache):
             masked = drop_at < len(drops) and drops[drop_at][0] <= position
             keys.append(int(token) + (MASKED_KEY_BASE if masked else 0))
         return keys
-
-    def _gongga_node_start(self, node_id: int) -> Optional[int]:
-        """The tape position a node's key starts at, from the branch above it."""
-        try:
-            node = self.tree_core.node_by_id(node_id)
-        except (KeyError, IndexError):
-            return None
-        start = 0
-        while node is not None and node.parent is not None:
-            if node.key is None:
-                return None
-            start += len(node.key.token_ids)
-            node = node.parent
-        return start - len(self.tree_core.node_by_id(node_id).key.token_ids)
 
     def gongga_holder(self, extra_key: Any, position: int) -> Optional[tuple[Any, int]]:
         """The node that covers one tape position right now, and the offset in it.
@@ -4223,6 +4212,24 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id = session.get(position)
         if node_id is None:
             return None
+        holder = self._gongga_covers(node_id, position)
+        if holder is None:
+            return None
+        node, start = holder
+        return node, position - start
+
+    def _gongga_covers(
+        self, node_id: Any, position: int
+    ) -> Optional[tuple[Any, int]]:
+        """The node among `node_id`'s ancestors that covers `position`, and its start.
+
+        # Invariant
+
+        A split moves a node's start without changing its id, so an id recorded
+        before the split names a node that may no longer hold the position. The
+        covering node is then one of its ancestors, and the branch above it is
+        the only thing that says where that ancestor starts.
+        """
         try:
             node = self.tree_core.node_by_id(node_id)
         except (KeyError, IndexError):
@@ -4237,7 +4244,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if key is None:
                 return None
             if start <= position < start + len(key):
-                return node, position - start
+                return node, start
             start += len(key)
         return None
 
