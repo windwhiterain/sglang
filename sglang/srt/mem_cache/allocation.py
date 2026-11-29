@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import defaultdict
 from typing import TYPE_CHECKING, Optional
 
@@ -423,6 +424,24 @@ def alloc_for_extend(
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
     sparse_keeps = sparse_extend_keeps(batch, alloc_page_size)
+    if os.environ.get("KVMASK_SCHED_DEBUG"):
+        seen = getattr(batch, "_gongga_alloc_seen", None)
+        if seen is None:
+            seen = set()
+            batch._gongga_alloc_seen = seen
+        for index, rid in enumerate(getattr(batch, "rids", None) or []):
+            if rid in seen:
+                continue
+            seen.add(rid)
+            keeps = None if sparse_keeps is None else sparse_keeps[index]
+            extend = (
+                int(batch.extend_lens[index]) if index < len(batch.extend_lens) else None
+            )
+            print(
+                "KVALLOC rid=%s sparse=%s extend=%s keeps=%s"
+                % (rid, sparse_keeps is not None, extend, None if keeps is None else len(keeps)),
+                flush=True,
+            )
     if sparse_keeps is not None:
         # A fully masked extend is still a real extend: the row needs
         # one entry per position, every one the pool's sink, and no

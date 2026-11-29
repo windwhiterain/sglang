@@ -5334,6 +5334,76 @@ class Scheduler(
         return ClearHiCacheReqOutput(success=if_success)
 
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
+    def _kv_stall_dump(self) -> None:
+        """One line a second while the engine is not idle: what is still pending.
+
+        # Invariant
+
+        Read-only. Every count is a structure the scheduler already holds, and the
+        line is written from the poll that would otherwise spin silently.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_kv_stall_last", 0.0) < 1.0:
+            return
+        self._kv_stall_last = now
+        tree = self.tree_cache
+        controller = getattr(tree, "cache_controller", None)
+        acks = len(controller.ack_load_queue) if controller is not None else -1
+        loads = len(getattr(tree, "ongoing_load_back", None) or {})
+        writes = len(getattr(tree, "ongoing_write_through", None) or {})
+        running = len(getattr(self.running_batch, "reqs", None) or [])
+        results = len(getattr(self, "result_queue", None) or [])
+        counters = ""
+        for name in (
+            "total_size",
+            "evictable_size",
+            "protected_size",
+            "full_evictable_size",
+            "full_protected_size",
+        ):
+            method = getattr(tree, name, None)
+            if method is None:
+                continue
+            try:
+                counters += " %s=%s" % (name.split("_size")[0], method())
+            except Exception as failure:  # a probe: the failure is the reading
+                counters += " %s=!%r" % (name.split("_size")[0], failure)
+        try:
+            flat = tree.all_values_flatten()
+            counters += " stored=%d backed=%d" % (
+                flat.numel(),
+                int(torch.count_nonzero(flat)),
+            )
+        except Exception as failure:  # a probe: the failure is the reading
+            counters += " stored=!%r" % (failure,)
+        parked = []
+        for request in list(self.waiting_queue)[:4]:
+            parked.append(
+                "%s/%s@%s"
+                % (
+                    len(getattr(request, "fill_ids", []) or []),
+                    getattr(getattr(request, "kv", None), "cache_protected_len", None),
+                    getattr(getattr(request, "kv", None), "memory_sparse_protected_end", None),
+                )
+            )
+        print(
+            "KVSTALL loads=%d writes=%d acks=%d waiting=%d running=%d chunked=%s"
+            " results=%d batch_full=%s%s parked=%s"
+            % (
+                loads,
+                writes,
+                acks,
+                len(self.waiting_queue),
+                running,
+                self.chunked_req is not None,
+                results,
+                getattr(self.running_batch, "batch_is_full", None),
+                counters,
+                ",".join(parked),
+            ),
+            flush=True,
+        )
+
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         self.dp_attn_adapter.drop_sync_wait_carry()
@@ -5349,6 +5419,8 @@ class Scheduler(
         # post-flush below.
         fully_idle = self.is_fully_idle()
         if not fully_idle:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                self._kv_stall_dump()
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()
             if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:

@@ -1439,6 +1439,35 @@ class PrefillAdder:
     ):
         result = self._add_one_req_inner(req, has_chunked_req, truncation_align_size)
         if result is AddReqResult.NO_TOKEN:
+            # The view says which positions are not read; a shortfall is the moment
+            # that statement can buy room. Only as many rows as the shortfall needs.
+            offload = getattr(self.tree_cache, "gongga_offload_masked", None)
+            if offload is not None and getattr(req, "_gongga_offload_dry", 0) < 2:
+                from sglang.srt.layers.attention.gongga_prefill import (
+                    visible_extend_len as _visible,
+                )
+
+                _cand = len(req.full_untruncated_fill_ids) - req.prefix_len
+                _visible_len = _visible(req, req.prefix_len, _cand)
+                # What this request must place: its visible extend, plus the per-request
+                # overhead. `remaining_total` is the pool's size here, not its free rows.
+                _need = _visible_len + self.per_req_token_overhead + 1
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        "KVOFFHOOK rid=%s tree=%s visible=%d need=%d"
+                        % (req.rid, type(self.tree_cache).__name__, _visible_len, _need),
+                        flush=True,
+                    )
+                # A request may need room more than once; what ends the loop is an
+                # attempt that frees nothing, twice.
+                _moved = offload(req, _need)
+                req._gongga_offload_dry = 0 if _moved > 0 else getattr(
+                    req, "_gongga_offload_dry", 0
+                ) + 1
+                if _moved > 0:
+                    result = self._add_one_req_inner(
+                        req, has_chunked_req, truncation_align_size
+                    )
             # A refusal is retried every step, which is right while something running
             # can free its KV. A reservation larger than the pool never becomes
             # admissible, and the retry then spins forever with the request unanswered
