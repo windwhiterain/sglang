@@ -4424,6 +4424,12 @@ class UnifiedRadixCache(BasePrefixCache):
                     restored += length
             start += length
         req._gongga_host_start = None
+        if restored:
+            # Not `host_hit_length`: the scheduler reads that field as a promise to
+            # load back that many rows of the host *prefix*, and the restore has
+            # already moved them (measured: setting it made the next request fail
+            # outright). The restored count is reported on its own instead.
+            req.gongga_restored_tokens = restored
         if os.environ.get("KVMASK_SCHED_DEBUG"):
             print(
                 "KVHOLE rid=%s chain=%d host_only=%d restored=%d start=%d"
