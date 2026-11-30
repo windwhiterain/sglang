@@ -4554,6 +4554,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 # rows the node still holds, and after `value = None` the answer is
                 # zero -- which is why the first attempt left the ledger untouched.
                 ledger = base.reclaimable_value_len(node) if base is not None else 0
+                before = (
+                    self.tree_core.component_evictable_size_.get(
+                        BASE_COMPONENT_TYPE, 0
+                    ),
+                    self.tree_core.component_protected_size_.get(
+                        BASE_COMPONENT_TYPE, 0
+                    ),
+                    self.token_to_kv_pool_allocator.available_size(),
+                    len(self.tree_core.evictable_device_leaves),
+                    sum(
+                        len(n.component_data[BASE_COMPONENT_TYPE].value)
+                        for n in self.tree_core.evictable_device_leaves
+                        if n.component_data[BASE_COMPONENT_TYPE].value is not None
+                    ),
+                )
                 node.component_data[BASE_COMPONENT_TYPE].value = None
                 self.token_to_kv_pool_allocator.free(slots)
                 # The component's own ledger counts the rows it holds on device;
@@ -4565,6 +4580,29 @@ class UnifiedRadixCache(BasePrefixCache):
                         BASE_COMPONENT_TYPE
                     ] -= ledger
                     self.tree_core._update_evictable_leaf_sets(node)
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    after = (
+                        self.tree_core.component_evictable_size_.get(
+                            BASE_COMPONENT_TYPE, 0
+                        ),
+                        self.tree_core.component_protected_size_.get(
+                            BASE_COMPONENT_TYPE, 0
+                        ),
+                        self.token_to_kv_pool_allocator.available_size(),
+                        len(self.tree_core.evictable_device_leaves),
+                        sum(
+                            len(n.component_data[BASE_COMPONENT_TYPE].value)
+                            for n in self.tree_core.evictable_device_leaves
+                            if n.component_data[BASE_COMPONENT_TYPE].value is not None
+                        ),
+                    )
+                    print(
+                        "KVLEDGER node=%s rows=%d ledger=%d "
+                        "evictable %d->%d protected %d->%d avail %d->%d "
+                        "leaves %d->%d leafrows %d->%d"
+                        % ((node.id, len(value), ledger) + before + after),
+                        flush=True,
+                    )
                 freed += len(value)
                 lo += length
         if os.environ.get("KVMASK_SCHED_DEBUG") and freed:
