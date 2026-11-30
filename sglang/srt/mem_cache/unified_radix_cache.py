@@ -4542,8 +4542,29 @@ class UnifiedRadixCache(BasePrefixCache):
                 # exactly the rows one offload released (protected=2008 after
                 # freed=2008). `value = None` with `host_value` set is what the read
                 # path calls a host hit.
+                base = next(
+                    (
+                        comp
+                        for comp in self.tree_core.components
+                        if comp.component_type == BASE_COMPONENT_TYPE
+                    ),
+                    None,
+                )
+                # Measured before the value goes: `reclaimable_value_len` reads the
+                # rows the node still holds, and after `value = None` the answer is
+                # zero -- which is why the first attempt left the ledger untouched.
+                ledger = base.reclaimable_value_len(node) if base is not None else 0
                 node.component_data[BASE_COMPONENT_TYPE].value = None
                 self.token_to_kv_pool_allocator.free(slots)
+                # The component's own ledger counts the rows it holds on device;
+                # they just left, so the count leaves with them, or the pool's
+                # invariant reports more evictable rows than the pool has (measured:
+                # evictable=35967 against total=23323).
+                if base is not None:
+                    self.tree_core.component_evictable_size_[
+                        BASE_COMPONENT_TYPE
+                    ] -= ledger
+                    self.tree_core._update_evictable_leaf_sets(node)
                 freed += len(value)
                 lo += length
         if os.environ.get("KVMASK_SCHED_DEBUG") and freed:

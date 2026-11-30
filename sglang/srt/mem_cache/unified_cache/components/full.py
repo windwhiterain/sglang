@@ -310,13 +310,23 @@ class FullComponent(TreeComponent):
             cur.component_data[ct].lock_ref += 1
             cur = cur.parent
 
-        # Lock the device-on segment up to root
+        # Lock the device-on segments up to root. An evicted segment may sit
+        # anywhere on the path, not only at its bottom: a gongga view masks spans
+        # in the middle of a live branch, and those are handed to the host cache
+        # while the tail after them stays resident. A hole has nothing on device
+        # to protect, so it is locked like the bottom run and the walk goes on
+        # through it.
         delta = 0
         while cur is not root:
             cd = cur.component_data[ct]
-            assert cd.value is not None, (
-                f"FULL invariant broken: evicted ancestor {cur.id} above device-on segment"
-            )
+            if cd.value is None:
+                if cd.host_value is not None:
+                    cd.lock_ref += 1
+                    cur = cur.parent
+                    continue
+                assert False, (
+                    f"FULL invariant broken: evicted node {cur.id} with no host copy"
+                )
             if cd.lock_ref == 0:
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] -= key_len
