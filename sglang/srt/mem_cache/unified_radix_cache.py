@@ -4375,7 +4375,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
         )
 
-    def gongga_restore_holes(self, req) -> int:
+    def gongga_restore_holes(self, req, matched_total: int = 0) -> int:
         """Load back the host-only spans the matched path crosses.
 
         # Invariant
@@ -4392,6 +4392,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.cache_controller is None:
             return 0
+        from sglang.srt.layers.attention.gongga_offload import visible_host_token_count
+        from sglang.srt.layers.attention.gongga_prefill import _drops as _gongga_drops
         anchor = getattr(req, "last_node", None)
         if anchor is None:
             return 0
@@ -4406,6 +4408,7 @@ class UnifiedRadixCache(BasePrefixCache):
         chain.reverse()
         restored = 0
         host_only = 0
+        uncovered = False
         start = 0
         for node in chain:
             length = len(node.key.token_ids) if node.key is not None else 0
@@ -4422,13 +4425,41 @@ class UnifiedRadixCache(BasePrefixCache):
                 req._gongga_host_start = start
                 if self.load_back(node.id, req=req):
                     restored += length
+                elif visible_host_token_count(req, length):
+                    # The view reads this span and it could not be brought back: the
+                    # request may not claim the position.
+                    uncovered = True
+                    if os.environ.get("KVMASK_SCHED_DEBUG"):
+                        print(
+                            "KVUNCOVERED rid=%s node=%s start=%d len=%d visible=%d drops=%s"
+                            % (
+                                req.rid,
+                                node.id,
+                                start,
+                                length,
+                                visible_host_token_count(req, length),
+                                _gongga_drops(req),
+                            ),
+                            flush=True,
+                        )
             start += length
         req._gongga_host_start = None
-        if restored:
-            # Not `host_hit_length`: the scheduler reads that field as a promise to
-            # load back that many rows of the host *prefix*, and the restore has
-            # already moved them (measured: setting it made the next request fail
-            # outright). The restored count is reported on its own instead.
+        if host_only and not uncovered:
+            # Every hole is either materialized again or wholly masked, so the match
+            # does reach as far as it says: a hole the view does not read costs
+            # nothing to claim. Without this the resume point stays at the last node
+            # before the first hole, and the rows already on the host are charged as
+            # a fresh prefill (measured: 'needs 28641 tokens and only 23323 can be
+            # freed' on a 30 572-token tape whose recall re-read one span).
+            #
+            # `full_kv_hit_length` is the longest Full-KV prefix the tree holds on
+            # device *or* host, which is the length this request really resumes at.
+            covered = int(matched_total) or int(
+                getattr(req, "num_matched_prefix_tokens", 0) or 0
+            )
+            req.prefix_len = max(int(getattr(req, "prefix_len", 0) or 0), covered)
+            if chain:
+                req.last_node = chain[-1].id
             req.gongga_restored_tokens = restored
         if os.environ.get("KVMASK_SCHED_DEBUG"):
             print(

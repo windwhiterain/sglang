@@ -310,7 +310,9 @@ def match_kv_cache(
     if req.rid.startswith("kvmask-"):
         restore = getattr(tree_cache, "gongga_restore_holes", None)
         if restore is not None:
-            req.gongga_restored_tokens = restore(req)
+            req.gongga_restored_tokens = restore(
+                req, int(getattr(match_result, "full_kv_hit_length", 0) or 0)
+            )
     return match_result
 
 
