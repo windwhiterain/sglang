@@ -4301,6 +4301,32 @@ class UnifiedRadixCache(BasePrefixCache):
                 drop_at += 1
             masked = drop_at < len(drops) and drops[drop_at][0] <= position
             keys.append(int(token) + (MASKED_KEY_BASE if masked else 0))
+        where = os.environ.get("KVMASK_KEYS_AT")
+        if where:
+            at = int(where)
+            for position in range(max(0, at - 3), min(len(keys), at + 4)):
+                holder = self.gongga_holder(req.extra_key, position)
+                stored = None
+                if holder is not None:
+                    node, start = holder
+                    offset = position - start
+                    if node.key is not None and 0 <= offset < len(node.key.token_ids):
+                        stored = int(node.key.token_ids[offset])
+                print(
+                    "KVKEY rid=%s pos=%d token=%d stored=%s emitted=%d raw=%s "
+                    "ledger=%d maxpos=%s"
+                    % (
+                        req.rid,
+                        position,
+                        int(token_ids[position]),
+                        stored,
+                        keys[position],
+                        spans.get(position),
+                        len(spans),
+                        max(spans) if spans else None,
+                    ),
+                    flush=True,
+                )
         return keys
 
     def gongga_holder(self, extra_key: Any, position: int) -> Optional[tuple[Any, int]]:
@@ -4461,9 +4487,10 @@ class UnifiedRadixCache(BasePrefixCache):
                                 BASE_COMPONENT_TYPE
                             ] += length
                             self.tree_core._update_evictable_leaf_sets(node)
-                        self.gongga_register_positions(
-                            req.extra_key, start, start + length, node.id
-                        )
+                        if os.environ.get("KVMASK_RESTORE_REG", "0") == "1":
+                            self.gongga_register_positions(
+                                req.extra_key, start, start + length, node.id
+                            )
                         restored += length
                         loaded = True
                         if os.environ.get("KVMASK_SCHED_DEBUG"):
