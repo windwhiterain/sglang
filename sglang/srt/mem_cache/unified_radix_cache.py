@@ -4429,11 +4429,16 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if need <= 0 or self.cache_controller is None:
             return 0
-        # The masked spans of this request's own view first: nothing attends to
-        # them now, so they are the cheapest rows to lose, and they are exactly
-        # what a later recall comes back for. Only what they cannot cover is
-        # taken from leaves elsewhere.
-        freed = self._gongga_offload_interior(req, need)
+        # The masked spans of this request's own view are the cheapest rows to
+        # lose and exactly what a later recall comes back for -- but taking one
+        # that sits between the head and the live tail breaks the core's rule that
+        # an evicted ancestor may not have device rows below it (measured:
+        # "FULL invariant broken: evicted ancestor 103 above device-on segment").
+        # So it is off unless a run asks for it, and what is left is the pool's own
+        # leaf eviction, which cannot make that shape.
+        freed = 0
+        if os.environ.get("KVMASK_OFFLOAD_INTERIOR") == "1":
+            freed = self._gongga_offload_interior(req, need)
         if freed >= need:
             return freed
         result = self.evict_for_alloc(EvictParams(num_tokens=int(need - freed)))
