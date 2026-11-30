@@ -304,6 +304,13 @@ def match_kv_cache(
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
         req.kv.cache_protected_len = match_result.cache_protected_len
+    # A memory view leaves holes in the middle of the matched path, and the match
+    # names only a host prefix: whatever the view keeps visible has to come back
+    # here, before the forward that reads it.
+    if req.rid.startswith("kvmask-"):
+        restore = getattr(tree_cache, "gongga_restore_holes", None)
+        if restore is not None:
+            req.gongga_restored_tokens = restore(req)
     return match_result
 
 

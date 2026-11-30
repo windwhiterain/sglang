@@ -15,7 +15,12 @@ def host_selection(req, host):
     if view is None or not view["drops"]:
         return None
     host_length = host if isinstance(host, int) else len(host)
-    start = req.prefix_len
+    # A host span's position in the tape comes from the path that leads to it; a
+    # caller that does not name one is the host-prefix case, which starts right
+    # after the matched device prefix.
+    start = getattr(req, "_gongga_host_start", None)
+    if start is None:
+        start = req.prefix_len
     end = start + host_length
     keep = torch.ones(host_length, dtype=torch.bool, device="cpu")
     for lo, hi in view["drops"]:
