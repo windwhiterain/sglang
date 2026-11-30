@@ -217,6 +217,9 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 # Global constants
 HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
 WAIT_WEIGHTS_READY_TIMEOUT = int(os.getenv("SGLANG_WAIT_WEIGHTS_READY_TIMEOUT", 120))
+# The startup warmup's own cache namespace. It is a name no client sends, so the
+# warmup's KV can never answer a real request nor share its ledger entry.
+SERVER_WARMUP_NAMESPACE = "__sglang_server_warmup__"
 
 
 # Store global states
@@ -2467,6 +2470,13 @@ def _execute_server_warmup(server_args: ServerArgs):
         # TODO Workaround the bug that embedding errors for list of size 1
         if get_parallel().num_dp_ranks == 1:
             json_data["text"] = json_data["text"][0]
+        # The warmup's KV is worth nothing to a caller: name it in a namespace of
+        # its own, both in the tree and in the positions ledger (extra_key is the
+        # ledger's key). Without this the warmup sits at the shared root, where it
+        # answers another request's first tokens and makes every fresh session's
+        # first stop read as `warmup's branch` instead of `empty tree`.
+        json_data["cache_salt"] = SERVER_WARMUP_NAMESPACE
+        json_data["extra_key"] = SERVER_WARMUP_NAMESPACE
 
     # Config debug dumping
     if get_observability().debug_tensor_dump_input_file:
