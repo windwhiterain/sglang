@@ -4424,10 +4424,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 if controller.ack_write_queue:
                     controller.ack_write_queue[-1].finish_event.synchronize()
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
-                # The node stays resident: only this span becomes a hole. An evicted
-                # interior node stops the walk before the positions after it, and the
-                # request then matches nothing and prefills the tape from zero.
-                value.zero_()
+                # The node stays resident so the prefix walk still matches across the
+                # gap, but it must stop claiming the rows it just handed to the host:
+                # a zeroed value still says "this node owns these slots", and the next
+                # eviction then frees them a second time -- measured as a pool leak of
+                # exactly the rows one offload released (protected=2008 after
+                # freed=2008). `value = None` with `host_value` set is what the read
+                # path calls a host hit.
+                node.component_data[BASE_COMPONENT_TYPE].value = None
                 self.token_to_kv_pool_allocator.free(slots)
                 freed += len(value)
                 lo += length
