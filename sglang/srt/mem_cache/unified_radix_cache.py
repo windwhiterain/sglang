@@ -4593,6 +4593,14 @@ class UnifiedRadixCache(BasePrefixCache):
                         BASE_COMPONENT_TYPE
                     ] -= ledger
                     self.tree_core._update_evictable_leaf_sets(node)
+                # The splits above moved node boundaries, and the position ledger
+                # still names the node it recorded before them; a key derived from a
+                # stale holder is not this position's key, the match then stops right
+                # there (measured: cached=4 on the request that should have hit the
+                # whole tape). Re-registering the span keeps the ledger in step.
+                self.gongga_register_positions(
+                    req.extra_key, lo, lo + length, node.id
+                )
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     print(
                         "KVLEDGER node=%s rows=%d ledger=%d before=%s after=%s"
