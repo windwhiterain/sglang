@@ -1,0 +1,14 @@
+[Unit]
+Description=gongga rig: one 8 GB card, the request names the model, swaps only when idle
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/whting/kv-mask
+ExecStart=/home/whting/kv-mask/.venv-sglang/bin/python /home/whting/kv-mask/exp/rigd.py
+Restart=on-failure
+RestartSec=5
+Environment=RIG_PORT=8310
+
+[Install]
+WantedBy=default.target

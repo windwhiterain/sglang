@@ -1,0 +1,30 @@
+[Unit]
+Description=MiniCPM5-2B mask-capable sglang backend on port 8313 (rig)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/whting/kv-mask/.worktrees/2b
+Environment=FOREGROUND=1
+Environment=MODE=mask
+Environment=TOOL_PARSER=minicpm5
+Environment=REASONING_PARSER=deepseek-r1
+Environment=TEMPLATE_KWARGS='{"enable_thinking": true}'
+Environment=PORT=8313
+Environment=KVMASK_OFFLOAD=1
+Environment=HICACHE_RATIO=2
+Environment=KVMASK_UNMASKED_CONTEXT=20000
+Environment=CTX=32768
+Environment=CHUNK=32768
+Environment=MAX_RUNNING=2
+Environment=MEM_FRACTION=0.78
+Environment=STATE=/home/whting/kv-mask/exp/2b-rig
+ExecStartPre=/bin/mkdir -p /home/whting/kv-mask/exp/2b-rig
+ExecStart=/usr/bin/bash /home/whting/kv-mask/.worktrees/2b/gongga/serve_2b.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target
