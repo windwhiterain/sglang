@@ -1756,6 +1756,67 @@ class PrefillAdder:
                 f"host_hit={host_hit_length} -> {result}",
                 flush=True,
             )
+            try:
+                _short = isinstance(result, _PrefillAdmission) and result.prefix_len < 100
+                _fill = len(req.full_untruncated_fill_ids)
+                if _short and _fill > 1000:
+                    try:
+                        from sglang.srt.layers.attention.gongga_prefill import (
+                            _drops as _gongga_drops,
+                        )
+
+                        _drop_spans = _gongga_drops(req) or []
+                    except Exception:
+                        _drop_spans = []
+                    _holder = getattr(self.tree_cache, "gongga_holder", None)
+                    _keys = []
+                    for _pos in (result.prefix_len, result.prefix_len + 1):
+                        if not (0 <= _pos < _fill):
+                            continue
+                        _tree_key = None
+                        if _holder is not None:
+                            _found = _holder(req.extra_key, _pos)
+                            if _found is not None:
+                                _node, _off = _found
+                                _tree_key = int(_node.key.token_ids[_off])
+                        _token = int(req.full_untruncated_fill_ids[_pos]) & 0xFFFFF
+                        _masked = any(
+                            lo <= _pos < hi for lo, hi in _drop_spans
+                        )
+                        _keys.append(
+                            (
+                                _pos,
+                                _tree_key,
+                                None if _tree_key is None else (_tree_key >> 40) & 0xFFFFF,
+                                _token,
+                                _masked,
+                            )
+                        )
+                    print(
+                        "KDBG stopkeys rid=%s prefix=%s tape=%s keys=%s"
+                        % (req.rid, result.prefix_len, _fill, _keys),
+                        flush=True,
+                    )
+                    _probe = getattr(self.tree_cache, "gongga_position_state", None)
+                    _shots = []
+                    if _probe is not None:
+                        for _pos in (0, result.prefix_len, result.prefix_len + 1):
+                            if 0 <= _pos < _fill:
+                                _tok = int(req.full_untruncated_fill_ids[_pos]) & 0xFFFFF
+                                _shots.append((_pos, _probe(req.extra_key, _pos, _tok)))
+                    print(
+                        "KDBG nomatch n=%d dict=%d pid=%d rid=%s cache=%d prefix=%s fill=%s key=%s host_hit=%s states=%s ledger=%s"
+                        % (
+                        getattr(self.tree_cache, "_gongga_reg_count", -1),
+                        id(getattr(self.tree_cache, "gongga_positions", None)),
+                        os.getpid(),
+                        req.rid,
+                        id(self.tree_cache),
+                        result.prefix_len, _fill, req.extra_key, host_hit_length, _shots, len(getattr(self.tree_cache, "gongga_positions", {}).get(req.extra_key, {}))),
+                        flush=True,
+                    )
+            except Exception as _why:  # a probe: the failure is the reading
+                print("KDBG nomatch failed: %r" % (_why,), flush=True)
             if result is AddReqResult.NO_TOKEN:
                 print(
                     f"KDBG nofit rid={req.rid} remaining_total={self.memory_budget.remaining_total} "

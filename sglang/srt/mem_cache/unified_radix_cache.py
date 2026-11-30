@@ -218,6 +218,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # removed: a read validates what it names and reports a stale entry as
         # absent, which is why no eviction path has to report here.
         self.gongga_positions: dict[Any, dict[int, tuple[int, int]]] = {}
+        UnifiedRadixCache._gongga_built = getattr(UnifiedRadixCache, "_gongga_built", 0) + 1
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "KDBG cache-new n=%d id=%d pid=%d"
+                % (UnifiedRadixCache._gongga_built, id(self), os.getpid()),
+                flush=True,
+            )
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -434,6 +441,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "KDBG cache-reset id=%d pid=%d ledger=%d"
+                % (id(self), os.getpid(), len(self.gongga_positions)),
+                flush=True,
+            )
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -1259,6 +1272,12 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self._components_tuple:
                 comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
 
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "KDBG insert pid=%d rid=%s tape=%d effective=%d prefix=%d"
+                % (os.getpid(), req.rid, len(req.origin_input_ids), effective_cache_len, req.prefix_len),
+                flush=True,
+            )
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
@@ -1276,6 +1295,19 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params.value = values
         result = self.insert(insert_params)
 
+        if result.rotation_tail_declined and os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "KDBG declined pid=%d rid=%s tape=%d from=%d upto=%d prefix=%d"
+                % (
+                    os.getpid(),
+                    req.rid,
+                    len(req.origin_input_ids),
+                    insert_params.prev_prefix_len,
+                    page_aligned_len,
+                    req.prefix_len,
+                ),
+                flush=True,
+            )
         if result.rotation_tail_declined:
             # Rotation-base discontinuity with the matched chain (pipelined
             # batches raced this request's insert against another chain over
@@ -1368,6 +1400,18 @@ class UnifiedRadixCache(BasePrefixCache):
         self.gongga_register_positions(
             req.extra_key, insert_params.prev_prefix_len, page_aligned_len, new_last_node
         )
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "KDBG inserted pid=%d rid=%s tape=%d from=%d upto=%d"
+                % (
+                    os.getpid(),
+                    req.rid,
+                    len(req.origin_input_ids),
+                    insert_params.prev_prefix_len,
+                    page_aligned_len,
+                ),
+                flush=True,
+            )
 
         # cleanup
         for comp in self._components_tuple:
@@ -4090,6 +4134,12 @@ class UnifiedRadixCache(BasePrefixCache):
         miss instead of handing out the sink.
         """
         if upto <= start:
+            if os.environ.get("KVMASK_SCHED_DEBUG"):
+                print(
+                    "KDBG reg-empty key=%r start=%d upto=%d ledger=%d"
+                    % (extra_key, start, upto, len(self.gongga_positions.get(extra_key, {}))),
+                    flush=True,
+                )
             return
         session = self.gongga_positions.setdefault(extra_key, {})
         node = self.tree_core.node_by_id(node_id)
@@ -4104,6 +4154,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 session[position] = int(node.id)
             end = begin
             node = node.parent
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            self._gongga_reg_count = getattr(self, "_gongga_reg_count", 0) + 1
+            print(
+                "KDBG reg n=%d dict=%d pid=%d key=%r start=%d upto=%d ledger=%d"
+                % (
+                    self._gongga_reg_count,
+                    id(self.gongga_positions),
+                    os.getpid(),
+                    extra_key,
+                    start,
+                    upto,
+                    len(session),
+                ),
+                flush=True,
+            )
 
     def gongga_position_state(self, extra_key: Any, position: int, token: int) -> str:
         """Why a tape position is or is not usable from the tree, as one word.
@@ -4313,14 +4378,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 if value is None or len(value) != length:
                     lo += max(length, 1)
                     continue
-                host = controller.write(value, node_id=node.id)
+                slots = value.clone()
+                host = controller.write(slots, node_id=node.id)
                 if host is None:
                     return freed
                 if controller.ack_write_queue:
                     controller.ack_write_queue[-1].finish_event.synchronize()
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
-                node.component_data[BASE_COMPONENT_TYPE].value = None
-                self.token_to_kv_pool_allocator.free(value)
+                # The node stays resident: only this span becomes a hole. An evicted
+                # interior node stops the walk before the positions after it, and the
+                # request then matches nothing and prefills the tape from zero.
+                value.zero_()
+                self.token_to_kv_pool_allocator.free(slots)
                 freed += len(value)
                 lo += length
         if os.environ.get("KVMASK_SCHED_DEBUG") and freed:
