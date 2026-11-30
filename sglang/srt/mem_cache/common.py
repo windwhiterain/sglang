@@ -310,6 +310,11 @@ def match_kv_cache(
     if req.rid.startswith("kvmask-"):
         restore = getattr(tree_cache, "gongga_restore_holes", None)
         if restore is not None:
+            # The deepest node the match visited, so the restore can measure how far
+            # the keys really reach past the hole it stopped at.
+            req.gongga_last_visited = int(
+                getattr(match_result, "last_visited_node_id", 0) or 0
+            )
             req.gongga_restored_tokens = restore(
                 req, int(getattr(match_result, "full_kv_hit_length", 0) or 0)
             )

@@ -4410,6 +4410,16 @@ class UnifiedRadixCache(BasePrefixCache):
         host_only = 0
         uncovered = False
         start = 0
+        import time
+
+        base = next(
+            (
+                comp
+                for comp in self.tree_core.components
+                if comp.component_type == BASE_COMPONENT_TYPE
+            ),
+            None,
+        )
         for node in chain:
             length = len(node.key.token_ids) if node.key is not None else 0
             data = node.component_data[BASE_COMPONENT_TYPE]
@@ -4423,9 +4433,46 @@ class UnifiedRadixCache(BasePrefixCache):
                 # the loader otherwise assumes a host prefix right after the
                 # matched device prefix, which an interior hole is not.
                 req._gongga_host_start = start
-                if self.load_back(node.id, req=req):
-                    restored += length
-                elif visible_host_token_count(req, length):
+                # `load_back` cannot serve this span: every load-back is anchored at
+                # a host *leaf*, and a hole in the middle of a live branch has
+                # children (measured: backuped=True, host_indices=0, host_leaf=False).
+                # The rows are on the host and the controller can copy them, so the
+                # copy is made here, into rows this restore owns.
+                device = self.token_to_kv_pool_allocator.alloc(length)
+                loaded = False
+                if device is not None:
+                    before = len(self.cache_controller.ack_load_queue)
+                    queued = self.cache_controller.load(
+                        data.host_value, node_id=node.id, device_indices=device
+                    )
+                    if queued is not None:
+                        waited = 0
+                        while (
+                            len(self.cache_controller.ack_load_queue) <= before
+                            and waited < 5000
+                        ):
+                            time.sleep(0.001)
+                            waited += 1
+                        if len(self.cache_controller.ack_load_queue) > before:
+                            self.cache_controller.ack_load_queue[-1].finish_event.synchronize()
+                        node.component_data[BASE_COMPONENT_TYPE].value = device
+                        if base is not None:
+                            self.tree_core.component_evictable_size_[
+                                BASE_COMPONENT_TYPE
+                            ] += length
+                            self.tree_core._update_evictable_leaf_sets(node)
+                        self.gongga_register_positions(
+                            req.extra_key, start, start + length, node.id
+                        )
+                        restored += length
+                        loaded = True
+                        if os.environ.get("KVMASK_SCHED_DEBUG"):
+                            print(
+                                "KVRESTORE node=%s start=%d rows=%d"
+                                % (node.id, start, length),
+                                flush=True,
+                            )
+                if not loaded and visible_host_token_count(req, length):
                     # The view reads this span and it could not be brought back: the
                     # request may not claim the position.
                     uncovered = True
@@ -4457,14 +4504,35 @@ class UnifiedRadixCache(BasePrefixCache):
             covered = int(matched_total) or int(
                 getattr(req, "num_matched_prefix_tokens", 0) or 0
             )
+            # The match stops at the first hole (measured: covered=1932 on a tape
+            # whose keys match to 30 572), so the length this request really reaches
+            # is measured here, along the path the match visited.
+            visited = int(getattr(req, "gongga_last_visited", 0) or 0)
+            if visited:
+                try:
+                    deep = self.tree_core.node_by_id(visited)
+                except (KeyError, IndexError):
+                    deep = None
+                reach = 0
+                while deep is not None and deep.parent is not None:
+                    reach += len(deep.key.token_ids) if deep.key is not None else 0
+                    deep = deep.parent
+                covered = max(covered, reach)
             req.prefix_len = max(int(getattr(req, "prefix_len", 0) or 0), covered)
             if chain:
                 req.last_node = chain[-1].id
             req.gongga_restored_tokens = restored
         if os.environ.get("KVMASK_SCHED_DEBUG"):
             print(
-                "KVHOLE rid=%s chain=%d host_only=%d restored=%d start=%d"
-                % (req.rid, len(chain), host_only, restored, req.prefix_len),
+                "KVHOLE rid=%s chain=%d host_only=%d restored=%d start=%d covered=%d"
+                % (
+                    req.rid,
+                    len(chain),
+                    host_only,
+                    restored,
+                    req.prefix_len,
+                    matched_total,
+                ),
                 flush=True,
             )
         return restored
