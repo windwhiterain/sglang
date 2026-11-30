@@ -4224,6 +4224,27 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         drops = sorted(gongga_drops(req) or ())
+        if os.environ.get("KVMASK_SCHED_DEBUG") and drops:
+            # What a masked position actually holds: a real slot, or the pool's sink.
+            # The offload path can only give back what it was given.
+            tally: dict[str, int] = {}
+            for lo, hi in drops[:3]:
+                for position in range(int(lo), min(int(hi), int(lo) + 16) + 1):
+                    holder = self.gongga_holder(req.extra_key, position)
+                    if holder is None:
+                        tally["unregistered"] = tally.get("unregistered", 0) + 1
+                        continue
+                    node, offset = holder
+                    data = node.component_data[BASE_COMPONENT_TYPE]
+                    value = data.value
+                    if value is not None and offset < len(value):
+                        state = "device" if int(value[offset]) != 0 else "sink"
+                    elif data.host_value is not None:
+                        state = "host"
+                    else:
+                        state = "evicted"
+                    tally[state] = tally.get(state, 0) + 1
+            print("KVSPAN rid=%s drops=%d %s" % (req.rid, len(drops), tally), flush=True)
         spans = self.gongga_positions.get(req.extra_key, {})
         holders: dict[int, Optional[tuple[Any, int]]] = {}
         keys: list[int] = []
@@ -4379,7 +4400,25 @@ class UnifiedRadixCache(BasePrefixCache):
                     lo += max(length, 1)
                     continue
                 slots = value.clone()
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        "KVOFFSPAN rid=%s node=%s rows=%d nonzero=%d"
+                        % (
+                            req.rid,
+                            node.id,
+                            len(slots),
+                            int((slots != 0).sum()),
+                        ),
+                        flush=True,
+                    )
                 host = controller.write(slots, node_id=node.id)
+                if host is not None:
+                    # The write queues an ack under this node's id, and the scheduler
+                    # pops that id from `ongoing_write_through` when it arrives. An
+                    # offload that registers nothing leaves the ack unnamed, which is
+                    # a KeyError on the next step -- and was invisible while the span
+                    # it copied held the pool's sink.
+                    self._track_write_through_node(node.id, None, [node.id])
                 if host is None:
                     return freed
                 if controller.ack_write_queue:

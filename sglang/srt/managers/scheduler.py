@@ -2712,7 +2712,7 @@ class Scheduler(
         # the visible input, which bounds slots. One subtraction of one
         # length states both, and that holds only while the two agree.
         from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
+            slot_extend_len,
         )
 
         max_new_tokens = max(
@@ -2722,7 +2722,7 @@ class Scheduler(
                 self.model_config.context_len - 1 - input_len,
                 self.max_total_num_tokens
                 - 1
-                - visible_extend_len(req, 0, input_len),
+                - slot_extend_len(req, 0, input_len),
             ),
         )
         # PrefillAdder reserves one page per shard; the allocator reserves one.
@@ -2734,7 +2734,7 @@ class Scheduler(
         # The pool holds the visible positions plus the output, and the
         # allocator's own bound is what states it.
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
-            visible_extend_len(req, 0, input_len),
+            slot_extend_len(req, 0, input_len),
             max_new_tokens,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
@@ -2757,7 +2757,7 @@ class Scheduler(
             self.token_to_kv_pool_allocator.available_size()
             + self.tree_cache.evictable_size()
         )
-        room = freeable - visible_extend_len(req, 0, input_len) - self.page_size - 1
+        room = freeable - slot_extend_len(req, 0, input_len) - self.page_size - 1
         if 0 < room < max_new_tokens:
             if _kdbg:
                 print(

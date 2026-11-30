@@ -1212,11 +1212,11 @@ class PrefillAdder:
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
         from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
+            slot_extend_len,
         )
         # The view masks part of this extend, and a masked position owns no
         # device slot, so only the visible tokens are charged.
-        visible_len = visible_extend_len(req, req.prefix_len, new_len)
+        visible_len = slot_extend_len(req, req.prefix_len, new_len)
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1251,7 +1251,7 @@ class PrefillAdder:
             mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
             request_slot_reserve=request_slot_reserve,
             is_chunked_continuation=True,
-            kv_extend_len=visible_extend_len(
+            kv_extend_len=slot_extend_len(
                 req, req.prefix_len, req.extend_len
             ),
         )
@@ -1444,7 +1444,7 @@ class PrefillAdder:
             offload = getattr(self.tree_cache, "gongga_offload_masked", None)
             if offload is not None and getattr(req, "_gongga_offload_dry", 0) < 2:
                 from sglang.srt.layers.attention.gongga_prefill import (
-                    visible_extend_len as _visible,
+                    slot_extend_len as _visible,
                 )
 
                 _cand = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1478,12 +1478,12 @@ class PrefillAdder:
             req._gongga_nofit = refusals
             if refusals >= 3:
                 from sglang.srt.layers.attention.gongga_prefill import (
-                    visible_extend_len,
+                    slot_extend_len,
                 )
 
                 cand = len(req.full_untruncated_fill_ids) - req.prefix_len
                 room = int(self.memory_budget.remaining_total)
-                visible = visible_extend_len(req, req.prefix_len, cand)
+                visible = slot_extend_len(req, req.prefix_len, cand)
                 fits = room - visible - self.per_req_token_overhead - 1
                 if 0 < fits < req.sampling_params.max_new_tokens:
                     if os.environ.get("KVMASK_SCHED_DEBUG"):
@@ -1521,7 +1521,7 @@ class PrefillAdder:
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
+            slot_extend_len,
         )
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
@@ -1536,7 +1536,7 @@ class PrefillAdder:
         # The masked span still travels through the forward, but its
         # compute is bounded by the chunk grid, not by a slot count.
         total_tokens = (
-            visible_extend_len(req, req.prefix_len, cand_extend_input_len)
+            slot_extend_len(req, req.prefix_len, cand_extend_input_len)
             + max_new
             + self.per_req_token_overhead
         )
@@ -1858,12 +1858,12 @@ class PrefillAdder:
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
         from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
+            slot_extend_len,
         )
 
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
-            extend_input_len=visible_extend_len(req, prefix_len, extend_len),
+            extend_input_len=slot_extend_len(req, prefix_len, extend_len),
             total_tokens=total_tokens,
             swa_host_hit_length=swa_host_hit_length,
             chunk_limit=chunk_limit,
@@ -1895,7 +1895,7 @@ class PrefillAdder:
                     total_tokens -= excess
                     can_admit, chunk_tokens_limit = self._check_prefill_budget(
                         req,
-                        extend_input_len=visible_extend_len(req, prefix_len, extend_len),
+                        extend_input_len=slot_extend_len(req, prefix_len, extend_len),
                         total_tokens=total_tokens,
                         swa_host_hit_length=swa_host_hit_length,
                         chunk_limit=chunk_limit,
@@ -1976,7 +1976,7 @@ class PrefillAdder:
         if admission.is_chunked:
             self.new_chunked_req = req
         from sglang.srt.layers.attention.gongga_prefill import (
-            visible_extend_len,
+            slot_extend_len,
         )
 
         self._update_prefill_budget(
@@ -1989,7 +1989,7 @@ class PrefillAdder:
                 req, extend_input_len=admission.extend_len
             ),
             replay_len=admission.replay_len,
-            kv_extend_len=visible_extend_len(
+            kv_extend_len=slot_extend_len(
                 req, admission.prefix_len, admission.extend_len
             ),
         )

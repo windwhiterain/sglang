@@ -1,12 +1,14 @@
 """Sparse extend allocation for gongga's declarative memory views.
 
-A view masks spans of the canonical tape. Only full-attention KV is masked: the
-linear and sliding-window layers read the whole tape, so the forward still
-covers every token. What a masked position must not do is own a device slot, so
-this module allocates slots for the visible positions only and scatters them
-back into a full-length slot vector whose masked entries carry slot zero, the
-pool's reserved sink. Logical positions are untouched: the request row keeps
-every position, and the attention mask is what keeps the sink out of the view.
+A view masks spans of the canonical tape. The mask is an attention fact, not an
+allocation one: a masked position's KV is still the KV of that tape, and a view
+that recalls it later reads it back instead of recomputing it. So every position
+of an extend owns a device slot, masked or not, and the attention mask built in
+`apply_memory_view` is the only thing that keeps a masked span out of the view.
+
+What pays for resident KV is offload, not the mask: when the pool is short, a
+masked span is written to the host cache and its slots are released
+(`gongga_offload_masked`), and a later view that reads it is served from there.
 
 Every import of another gongga module is deferred: `allocation.py` imports this
 module while the server is still wiring its cache, and the memory runtime pulls
@@ -80,6 +82,18 @@ def visible_extend_len(req, start, length):
     if length <= 0:
         return 0
     return length - dropped_between(req, start, start + length)
+
+
+def slot_extend_len(req, start, length):
+    """The slots this extend costs: every position of it.
+
+    # Invariant
+
+    A masked position owns a device slot, because the KV there is what a later
+    view that recalls it reads back. So the pool is charged the whole extend,
+    never only its visible part; `visible_extend_len` is the reporting length.
+    """
+    return max(0, int(length))
 
 
 def extend_keep(req):
@@ -184,38 +198,21 @@ def mark_sparse_row(req):
 
 
 def visible_slot_count(keeps, extend_lens):
-    """How many slots one extend allocates, given its per-request keep masks.
+    """How many slots one extend allocates.
 
-    An unmasked request in the same batch owns every position, a masked one
-    only its visible positions. The allocation and the scatter must agree on
-    this count, so both read it from here.
+    Every position owns one, masked or not: a masked position's KV is what a
+    later recall reads, so dropping it here would make every recall a recompute.
+    The masks still decide what the forward attends to; they no longer decide
+    what the pool holds.
     """
-    return sum(
-        int(length) if keep is None else int(keep.sum())
-        for keep, length in zip(keeps, extend_lens)
-    )
+    return sum(int(length) for length in extend_lens)
 
 
-def scatter_sparse_extend(allocated, keeps, extend_lens):
-    """Expand a visible-only allocation into a full-length slot vector.
+def scatter_sparse_extend(allocated, extend_lens):
+    """Give every position of the extend the slot allocated for it.
 
-    ``allocated`` may be empty: an extend whose positions are all masked owns
-    no slot, and its row is then the pool's sink throughout.
+    The vector is one entry per tape position, and no position is left holding
+    the sink: a masked position's KV is the KV a later view reads back.
     """
     total = sum(int(length) for length in extend_lens)
-    device = allocated.device
-    out = torch.zeros(total, dtype=allocated.dtype, device=device)
-    offset = 0
-    source = 0
-    for keep, length in zip(keeps, extend_lens):
-        length = int(length)
-        segment = out[offset : offset + length]
-        if keep is None:
-            segment.copy_(allocated[source : source + length])
-            source += length
-        else:
-            visible = int(keep.sum())
-            segment[keep.to(device)] = allocated[source : source + visible]
-            source += visible
-        offset += length
-    return out
+    return allocated[:total].clone()
