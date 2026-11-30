@@ -446,13 +446,25 @@ def alloc_for_extend(
         # A masked extend is a real extend: every one of its positions owns a
         # slot, so the row keeps the KV a later view reads back instead of the
         # pool's sink. What the masks decide is the attention, not the pool.
-        # Room comes from the pool's own write-back eviction, which runs inside
-        # `alloc_token_slots`: a row it takes is backed up to the host cache, so
-        # nothing has to be remembered about it here.
+        #
+        # Room comes from the pool's own write-back eviction first, and then, for
+        # what a leaf cannot give (the middle of this session's own branch), from
+        # `gongga_offload_masked`: a masked span there is exactly the one a recall
+        # later reads, so it leaves through the same write-through and comes back
+        # at the position it was written to.
+        wanted = visible_slot_count(sparse_keeps, batch.extend_lens)
+        allocator = batch.tree_cache.token_to_kv_pool_allocator
+        offload = getattr(batch.tree_cache, "gongga_offload_masked", None)
+        if offload is not None:
+            shortfall = wanted - allocator.available_size()
+            for req in getattr(batch, "reqs", None) or []:
+                if shortfall <= 0:
+                    break
+                shortfall -= offload(req, shortfall)
         out_cache_loc = scatter_sparse_extend(
             alloc_token_slots(
                 batch.tree_cache,
-                visible_slot_count(sparse_keeps, batch.extend_lens),
+                wanted,
             ),
             batch.extend_lens,
         )

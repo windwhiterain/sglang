@@ -4429,11 +4429,15 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if need <= 0 or self.cache_controller is None:
             return 0
-        result = self.evict_for_alloc(EvictParams(num_tokens=int(need)))
-        freed = int(getattr(result, "num_tokens_evicted", 0) or 0)
+        # The masked spans of this request's own view first: nothing attends to
+        # them now, so they are the cheapest rows to lose, and they are exactly
+        # what a later recall comes back for. Only what they cannot cover is
+        # taken from leaves elsewhere.
+        freed = self._gongga_offload_interior(req, need)
         if freed >= need:
             return freed
-        return freed + self._gongga_offload_interior(req, need - freed)
+        result = self.evict_for_alloc(EvictParams(num_tokens=int(need - freed)))
+        return freed + int(getattr(result, "num_tokens_evicted", 0) or 0)
 
     def _gongga_offload_interior(self, req, need: int) -> int:
         """Offload this request's masked blocks, up to `need` rows, and free them.
@@ -4501,12 +4505,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 slots = value.clone()
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     print(
-                        "KVOFFSPAN rid=%s node=%s rows=%d nonzero=%d"
+                        "KVOFFSPAN rid=%s node=%s start=%d rows=%d nonzero=%d drop=%d..%d"
                         % (
                             req.rid,
                             node.id,
+                            lo,
                             len(slots),
                             int((slots != 0).sum()),
+                            int(lo),
+                            int(lo) + len(slots) - 1,
                         ),
                         flush=True,
                     )
