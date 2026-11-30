@@ -1085,7 +1085,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = self.node_by_id(from_node_id)
         while node is not until_node:
             value = node.component_data[BASE_COMPONENT_TYPE].value
-            assert value is not None
+            if value is None:
+                # This span's rows live in the host cache: the device holds a hole
+                # there, and the caller fills it in from `host_selection` /
+                # `sparse_prefix`. A masked position is never attended, so the sink
+                # standing in for it cannot reach the forward.
+                length = len(node.key.token_ids) if node.key is not None else 0
+                value = self._empty_device_indices.new_zeros(length)
             prefix_chunks.append(value)
             node = node.parent
         if not prefix_chunks:

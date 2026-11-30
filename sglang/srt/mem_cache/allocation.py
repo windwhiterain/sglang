@@ -443,28 +443,16 @@ def alloc_for_extend(
                 flush=True,
             )
     if sparse_keeps is not None:
-        # A view that needs room takes it out of its own masked spans: their rows are
-        # the ones a later view reads back from the host cache, so releasing them is
-        # what keeps the tape's KV alive instead of dropping it. Admission's own
-        # estimate is optimistic (it counts interior rows as evictable), so the
-        # shortfall is settled here, where the allocation really happens.
-        wanted = visible_slot_count(sparse_keeps, batch.extend_lens)
-        allocator = batch.tree_cache.token_to_kv_pool_allocator
-        offload = getattr(batch.tree_cache, "gongga_offload_masked", None)
-        if offload is not None:
-            shortfall = wanted - allocator.available_size()
-            for req in getattr(batch, "reqs", None) or []:
-                if shortfall <= 0:
-                    break
-                freed = offload(req, shortfall)
-                shortfall -= freed
         # A masked extend is a real extend: every one of its positions owns a
         # slot, so the row keeps the KV a later view reads back instead of the
         # pool's sink. What the masks decide is the attention, not the pool.
+        # Room comes from the pool's own write-back eviction, which runs inside
+        # `alloc_token_slots`: a row it takes is backed up to the host cache, so
+        # nothing has to be remembered about it here.
         out_cache_loc = scatter_sparse_extend(
             alloc_token_slots(
                 batch.tree_cache,
-                wanted,
+                visible_slot_count(sparse_keeps, batch.extend_lens),
             ),
             batch.extend_lens,
         )

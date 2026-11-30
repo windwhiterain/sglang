@@ -4337,110 +4337,27 @@ class UnifiedRadixCache(BasePrefixCache):
 
 
     def gongga_offload_masked(self, req, need: int) -> int:
-        """Offload this request's masked blocks, up to `need` rows, and free them.
+        """Move `need` rows out of the device pool while keeping them on the host.
 
         # Invariant
 
-        A victim is wholly masked: the two boundaries of the span being offloaded are
-        the only places a node is cut, and a visible position is never inside one. The
-        copy to host completes before the rows are freed, so a recall can always
-        restore them at their original logical position. The node keeps its key, so
-        the prefix walk still matches across the gap.
-        """
-        from sglang.srt.layers.attention.gongga_memory import _load_view
+        The host copy is the only thing that makes a masked span cheap to come back
+        to: a view that reads those positions again is served from it, at the
+        position it was written to, instead of prefilling the span a second time.
+        This is sglang's own write-back eviction -- the cache runs with
+        `--hicache-write-policy write_back` -- not a second mechanism beside it: a
+        victim is backed up and its ack registered the way every other write-through
+        is, so nothing about the row's bookkeeping is special-cased.
 
-        if need <= 0:
+        A leaf that is still locked (a write in flight, a branch another request is
+        reading) is skipped by the walk, so one shortfall may take more than one
+        step to settle.
+        """
+        if need <= 0 or self.cache_controller is None:
             return 0
-        controller = self.cache_controller
-        if controller is None:
-            return 0
-        view = _load_view(req.rid)
-        drops = [] if not view else list(view["drops"] or [])
-        if os.environ.get("KVMASK_SCHED_DEBUG"):
-            print(
-                "KVOFFTRY rid=%s need=%d drops=%d prefix=%d upto=%s"
-                % (
-                    req.rid,
-                    need,
-                    len(drops),
-                    int(req.prefix_len),
-                    None if not view else view["upto_seq"],
-                ),
-                flush=True,
-            )
-        if not drops:
-            return 0
-        # `upto_seq` counts transcript rows, not tokens: the matched prefix is the
-        # only bound a tape position can be clamped by.
-        limit = int(req.prefix_len)
-        freed = 0
-        for lo, hi in view["drops"]:
-            lo, hi = max(int(lo), 0), min(int(hi), limit)
-            while lo < hi and freed < need:
-                holder = self.gongga_holder(req.extra_key, lo)
-                if holder is None:
-                    break
-                node, offset = holder
-                if offset > 0:
-                    self.tree_core._split_node(node.key, node, offset)
-                    holder = self.gongga_holder(req.extra_key, lo)
-                    if holder is None:
-                        break
-                    node, offset = holder
-                length = min(hi - lo, len(node.key.token_ids))
-                if length < len(node.key.token_ids):
-                    self.tree_core._split_node(node.key, node, length)
-                    holder = self.gongga_holder(req.extra_key, lo)
-                    if holder is None:
-                        break
-                    node, _ = holder
-                    length = len(node.key.token_ids)
-                value = node.component_data[BASE_COMPONENT_TYPE].value
-                if value is None or len(value) != length:
-                    lo += max(length, 1)
-                    continue
-                slots = value.clone()
-                if os.environ.get("KVMASK_SCHED_DEBUG"):
-                    print(
-                        "KVOFFSPAN rid=%s node=%s rows=%d nonzero=%d"
-                        % (
-                            req.rid,
-                            node.id,
-                            len(slots),
-                            int((slots != 0).sum()),
-                        ),
-                        flush=True,
-                    )
-                host = controller.write(slots, node_id=node.id)
-                if host is not None:
-                    # The write queues an ack under this node's id, and the scheduler
-                    # pops that id from `ongoing_write_through` when it arrives. An
-                    # offload that registers nothing leaves the ack unnamed, which is
-                    # a KeyError on the next step -- and was invisible while the span
-                    # it copied held the pool's sink.
-                    self._track_write_through_node(node.id, None, [node.id])
-                if host is None:
-                    return freed
-                if controller.ack_write_queue:
-                    controller.ack_write_queue[-1].finish_event.synchronize()
-                node.component_data[BASE_COMPONENT_TYPE].host_value = host
-                # The node stays resident so the prefix walk still matches across the
-                # gap, but it must stop claiming the rows it just handed to the host:
-                # a zeroed value still says "this node owns these slots", and the next
-                # eviction then frees them a second time -- measured as a pool leak of
-                # exactly the rows one offload released (protected=2008 after
-                # freed=2008). `value = None` with `host_value` set is what the read
-                # path calls a host hit.
-                node.component_data[BASE_COMPONENT_TYPE].value = None
-                self.token_to_kv_pool_allocator.free(slots)
-                freed += len(value)
-                lo += length
-        if os.environ.get("KVMASK_SCHED_DEBUG") and freed:
-            print(
-                "KVOFFLOUD rid=%s freed=%d need=%d" % (req.rid, freed, need),
-                flush=True,
-            )
-        return freed
+        result = self.evict_for_alloc(EvictParams(num_tokens=int(need)))
+        return int(getattr(result, "num_tokens_evicted", 0) or 0)
+
 
     def gongga_slot_at(self, extra_key: Any, position: int, token: int) -> Optional[int]:
         """The device slot this tree still holds for one tape position, or None.
