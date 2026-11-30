@@ -10,6 +10,7 @@ The code is in this repository (`gongga/serve_2b.sh`, `gongga/bench_2b.py`,
 cp rig.service rig-2b.service ~/.config/systemd/user/
 mkdir -p ~/.config/systemd/user/rig-2b.service.d
 cp rig-2b.service.d/*.conf ~/.config/systemd/user/rig-2b.service.d/
+mkdir -p ~/kv-mask/exp && cp rigd.py ~/kv-mask/exp/rigd.py   # what rig.service runs
 systemctl --user daemon-reload
 systemctl --user enable --now rig.service rig-2b.service   # 8310 is rigd, 8313 the model
 ```
@@ -42,7 +43,6 @@ fails instead of spinning), a prompt dump, an admission trace file, and the benc
 - **weights** — `/home/whting/kv-mask/models/MiniCPM5-2B`, not distributable from here;
 - **the venv** — `.venv-sglang` (sglang 0.5.23's dependencies plus torch), and `.compat/cuda`
   for the driver/toolkit mismatch this card has;
-- **`exp/rigd.py`** — the swap daemon, which lives beside the venv rather than in the tree;
 - **the roster entry** — `rig-lan/minicpm5-2b` is a provider row with `api =
   "openai-responses-memory-mask"`, `base_url = http://<rig>:8310/v1`, `unmasked_context =
   20000`, `context = 131072`; keys never go in a repository;
