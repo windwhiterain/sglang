@@ -4589,6 +4589,37 @@ class UnifiedRadixCache(BasePrefixCache):
                 if controller.ack_write_queue:
                     controller.ack_write_queue[-1].finish_event.synchronize()
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
+                # Publish the backup to the core now: until `finish_write_through`
+                # runs, the core's own answer (`is_backuped`) is False and every read
+                # of those rows comes back as an empty load spec.
+                self.tree_core.finish_write_through([node.id], node.id)
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    # Asked after the assignment: `backuped` reads host_value, so a
+                    # probe before it answers about a node that has not been written
+                    # yet (measured: backuped=False host_indices=0 for every span).
+                    try:
+                        spec, _comps = self.tree_core.build_load_back_spec(
+                            node.id, req=req
+                        )
+                        given = (
+                            0
+                            if spec is None or spec.host_indices is None
+                            else len(spec.host_indices)
+                        )
+                    except Exception as error:  # a probe must not change the path
+                        given = -1
+                        print("KVSPEC error %r" % (error,), flush=True)
+                    print(
+                        "KVSPEC node=%s backuped=%s host_indices=%d host_leaf=%s in_set=%s"
+                        % (
+                            node.id,
+                            self.tree_core.is_backuped(node.id),
+                            given,
+                            self.tree_core._is_host_leaf(node),
+                            node in self.tree_core.evictable_host_leaves,
+                        ),
+                        flush=True,
+                    )
                 # The node stays resident so the prefix walk still matches across the
                 # gap, but it must stop claiming the rows it just handed to the host:
                 # a zeroed value still says "this node owns these slots", and the next
