@@ -4570,12 +4570,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 # Measured before the value goes: `reclaimable_value_len` reads the
                 # rows the node still holds, and after `value = None` the answer is
                 # zero -- which is why the first attempt left the ledger untouched.
-                # The rows this span frees are exactly `len(value)`: `free(slots)`
-                # hands back that many, so the ledger must lose that many. A
-                # `reclaimable_value_len` (allocator units, page-rounded) leaves the
-                # two sides a few rows apart -- measured as total=23323 against
-                # available 5262 + evictable 18083.
-                ledger = len(value)
+                # The rows this span hands back are the ones `slots` really owns: a
+                # zero row is the pool's sink and frees nothing. `masked_aware_
+                # reclaimable` counts exactly that figure, which is the one the
+                # ledger was built with (`SGLANG_GONGGA_MASKED_LEDGER=1`).
+                ledger = int((slots != 0).sum())
                 before = self._gongga_ledger_snapshot()
                 node.component_data[BASE_COMPONENT_TYPE].value = None
                 self.token_to_kv_pool_allocator.free(slots)
