@@ -4224,27 +4224,49 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         drops = sorted(gongga_drops(req) or ())
-        if os.environ.get("KVMASK_SCHED_DEBUG") and drops:
-            # What a masked position actually holds: a real slot, or the pool's sink.
-            # The offload path can only give back what it was given.
-            tally: dict[str, int] = {}
-            for lo, hi in drops[:3]:
-                for position in range(int(lo), min(int(hi), int(lo) + 16) + 1):
-                    holder = self.gongga_holder(req.extra_key, position)
-                    if holder is None:
-                        tally["unregistered"] = tally.get("unregistered", 0) + 1
-                        continue
-                    node, offset = holder
-                    data = node.component_data[BASE_COMPONENT_TYPE]
-                    value = data.value
-                    if value is not None and offset < len(value):
-                        state = "device" if int(value[offset]) != 0 else "sink"
-                    elif data.host_value is not None:
-                        state = "host"
-                    else:
-                        state = "evicted"
-                    tally[state] = tally.get(state, 0) + 1
-            print("KVSPAN rid=%s drops=%d %s" % (req.rid, len(drops), tally), flush=True)
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            # What a masked position holds, and what a position the view keeps
+            # visible holds after the pool had a chance to drop it: a recall must
+            # find `device` or `host`, never a hole it reports as cached.
+            view = None
+            try:
+                from sglang.srt.layers.attention.gongga_prefill import _view as _gv
+
+                view = _gv(req)
+            except Exception:
+                view = None
+            for tag, ranges in (
+                ("drops", drops[:3]),
+                ("visible", (view or {}).get("visible", [])[:2]),
+            ):
+                if not ranges:
+                    continue
+                tally: dict[str, int] = {}
+                for lo, hi in ranges:
+                    for position in range(int(lo), min(int(hi), int(lo) + 16) + 1):
+                        holder = self.gongga_holder(req.extra_key, position)
+                        if holder is None:
+                            state = "unregistered"
+                        else:
+                            node, offset = holder
+                            data = node.component_data[BASE_COMPONENT_TYPE]
+                            value = data.value
+                            # A node the pool took may keep a zeroed value, so the
+                            # eviction flag is asked first: a zeroed row is not a
+                            # sink, it is a row that left.
+                            if bool(getattr(node, "evicted", False)):
+                                state = "evicted"
+                            elif data.host_value is not None:
+                                state = "host"
+                            elif value is not None and offset < len(value):
+                                state = "device" if int(value[offset]) != 0 else "sink"
+                            else:
+                                state = "no_value"
+                        tally[state] = tally.get(state, 0) + 1
+                print(
+                    "KVSPAN rid=%s %s=%d %s" % (req.rid, tag, len(ranges), tally),
+                    flush=True,
+                )
         spans = self.gongga_positions.get(req.extra_key, {})
         holders: dict[int, Optional[tuple[Any, int]]] = {}
         keys: list[int] = []
