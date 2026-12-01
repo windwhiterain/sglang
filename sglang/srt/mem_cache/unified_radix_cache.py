@@ -4836,18 +4836,16 @@ class UnifiedRadixCache(BasePrefixCache):
                         flush=True,
                     )
                 host = controller.write(slots, node_id=node.id)
-                if host is not None:
-                    # The write queues an ack under this node's id, and the scheduler
-                    # pops that id from `ongoing_write_through` when it arrives. An
-                    # offload that registers nothing leaves the ack unnamed, which is
-                    # a KeyError on the next step -- and was invisible while the span
-                    # it copied held the pool's sink.
-                    self._track_write_through_node(node.id, None, [node.id])
                 if host is None:
                     return freed
-                if controller.ack_write_queue:
-                    controller.ack_write_queue[-1].finish_event.synchronize()
+                # The ack is keyed by node id. A restore can make this same node
+                # resident and a later pressure pass can offload it again before the
+                # first ack drains; two acks under one id would pop one registration
+                # twice. Commit this offload's bookkeeping before the node can leave
+                # the host-only state again.
+                self._track_write_through_node(node.id, None, [node.id])
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
+                self.writing_check(write_back=True)
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     print(
                         "KVDIGEST host node=%s %s out=%s"
@@ -4858,12 +4856,6 @@ class UnifiedRadixCache(BasePrefixCache):
                         ),
                         flush=True,
                     )
-                # No `finish_write_through` here: the restore reads `host_value` and
-                # copies the rows itself, so nothing needs the core to publish the
-                # backup -- and publishing it materializes the node through the
-                # core's own `_set_component_value`, which books the rows a second
-                # time under whichever counter the lock happens to say (measured: a
-                # protected figure that nothing ever released).
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     # Asked after the assignment: `backuped` reads host_value, so a
                     # probe before it answers about a node that has not been written
