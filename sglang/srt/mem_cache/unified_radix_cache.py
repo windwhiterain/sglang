@@ -4469,6 +4469,8 @@ class UnifiedRadixCache(BasePrefixCache):
             import hashlib
 
             candidates = [
+                getattr(self, "kv_pool", None),
+                self.token_to_kv_pool_allocator.get_kvcache(),
                 self.token_to_kv_pool_allocator,
                 getattr(self.token_to_kv_pool_allocator, "full_attn_allocator", None),
                 getattr(self.token_to_kv_pool_allocator, "pool", None),

@@ -613,6 +613,16 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        # The pool that owns the KV bytes is not reachable from the tree cache, and
+        # the memory view's probe hashes those bytes on both sides of a host trip.
+        self.tree_cache.kv_pool = getattr(result, "token_to_kv_pool", None)
+        if os.environ.get("KVMASK_SCHED_DEBUG") and self.tree_cache.kv_pool is None:
+            names = [n for n in dir(result) if "pool" in n.lower()]
+            mine = [n for n in dir(self) if "pool" in n.lower()]
+            print(
+                "KVPOOLPROBE result=%s self=%s" % (names[:8], mine[:8]),
+                flush=True,
+            )
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
