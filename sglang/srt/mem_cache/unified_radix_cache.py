@@ -4468,19 +4468,20 @@ class UnifiedRadixCache(BasePrefixCache):
             # A host pool is a group of named entries; the buffers live on each
             # entry's own pool.
             inner = getattr(getattr(pool, "anchor_entry", None), "host_pool", None)
-            getter = getattr(inner, "get_key_buffer", None) or getattr(
-                pool, "get_key_buffer", None
-            )
-            buffer = getter(0)
+            refs = getattr(inner, "k_data_refs", None)
+            if refs:
+                buffer = refs[0]
+            else:
+                buffer = inner.kv_buffer[0, 0]
             index = torch.as_tensor(host_indices).long().reshape(-1)
             rows = buffer[index].detach().to("cpu").float().numpy()
             return hashlib.sha1(rows.tobytes()).hexdigest()[:16]
         except Exception as error:
-            names = [n for n in dir(pool) if "buffer" in n.lower() or "kv" in n.lower()]
-            return "err:%s:%s names=%s" % (
+            return "err:%s:%s inner=%s refs=%s" % (
                 type(error).__name__,
-                str(error)[:50],
-                ",".join(names[:6]),
+                str(error),
+                type(inner).__name__,
+                type(refs).__name__,
             )
 
     def gongga_rows_digest(self, slots):
@@ -4549,7 +4550,6 @@ class UnifiedRadixCache(BasePrefixCache):
         host_only = 0
         uncovered = False
         start = 0
-        import time
 
         base = next(
             (
@@ -4588,7 +4588,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     device = self.token_to_kv_pool_allocator.alloc(length)
                 loaded = False
                 if device is not None:
-                    before = len(self.cache_controller.ack_load_queue)
                     queued = self.cache_controller.load(
                         data.host_value, node_id=node.id, device_indices=device
                     )
@@ -4599,16 +4598,15 @@ class UnifiedRadixCache(BasePrefixCache):
                         # the ack without touching locks this restore never took --
                         # the rows and the ledgers are already settled here.
                         self.ongoing_load_back[node.id] = []
-                    if queued is not None:
-                        waited = 0
-                        while (
-                            len(self.cache_controller.ack_load_queue) <= before
-                            and waited < 5000
-                        ):
-                            time.sleep(0.001)
-                            waited += 1
-                        if len(self.cache_controller.ack_load_queue) > before:
-                            self.cache_controller.ack_load_queue[-1].finish_event.synchronize()
+                        # `load` only queues the transfer. Without submitting it the
+                        # digest below reads uninitialized device rows (measured: five
+                        # restored spans differed from their host copies). Drain the
+                        # acks now so a later restore of this same node cannot collide
+                        # with this node-id key.
+                        self.cache_controller.start_loading()
+                        self.loading_check(
+                            finish_count=len(self.cache_controller.ack_load_queue)
+                        )
                         node.component_data[BASE_COMPONENT_TYPE].value = device
                         if base is not None:
                             # FULL's own stores go through the insert paths, and the
