@@ -4592,10 +4592,11 @@ class UnifiedRadixCache(BasePrefixCache):
             if chain:
                 req.last_node = chain[-1].id
             req.gongga_restored_tokens = restored
-            # These rows came out of the host cache, which is what the scheduler's
-            # own `host_hit` counts; reported there so the metric says where they
-            # came from. `needs_host_load_back` skips the second load.
-            req.host_hit_length = int(getattr(req, "host_hit_length", 0) or 0) + restored
+            # Not `host_hit_length`: admission states a prefix as device rows plus
+            # host rows, contiguous, and asserts that against the request
+            # (`req.prefix_len == admission.prefix_len`). A restored span in the
+            # middle of a live branch is neither, so reporting it there makes the two
+            # numbers disagree and the next step asserts (measured).
         if os.environ.get("KVMASK_SCHED_DEBUG"):
             print(
                 "KVHOLE rid=%s chain=%d host_only=%d restored=%d start=%d covered=%d"
