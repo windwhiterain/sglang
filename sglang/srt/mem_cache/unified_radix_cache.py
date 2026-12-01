@@ -4437,6 +4437,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 session[position] = int(node.id)
             start += length
 
+    def gongga_lock_census(self) -> None:
+        """State every node that still holds a lock, so a missing release can be named."""
+        root = self.tree_core.root_node
+        stack = [(root, 0)]
+        held = []
+        while stack:
+            node, start = stack.pop()
+            for child in node.children.values():
+                length = len(child.key.token_ids) if child.key is not None else 0
+                cd = child.component_data[BASE_COMPONENT_TYPE]
+                if cd.lock_ref > 0 or cd.host_lock_ref > 0:
+                    held.append(
+                        (int(child.id), start, length, cd.lock_ref, cd.host_lock_ref)
+                    )
+                stack.append((child, start + length))
+        print(
+            "LOCKCENSUS nodes=%d rows=%d %s"
+            % (len(held), sum(h[2] for h in held), held[:6]),
+            flush=True,
+        )
+
     def gongga_restore_holes(self, req, matched_total: int = 0) -> int:
         """Load back the host-only spans the matched path crosses.
 
@@ -4589,8 +4610,11 @@ class UnifiedRadixCache(BasePrefixCache):
                     deep = deep.parent
                 covered = max(covered, reach)
             req.prefix_len = max(int(getattr(req, "prefix_len", 0) or 0), covered)
-            if chain:
-                req.last_node = chain[-1].id
+            # `last_node` is left as the match named it: it is what admission locks
+            # (`req.lock = tree_cache.lock(req.last_node)`), and moving it to the
+            # deepest node made every retried admission lock a node the release path
+            # did not know about -- the pool then reported protected rows it did not
+            # have (8 324 of them, enough to take the scheduler down on round two).
             req.gongga_restored_tokens = restored
             # Not `host_hit_length`: admission states a prefix as device rows plus
             # host rows, contiguous, and asserts that against the request
@@ -4598,6 +4622,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # middle of a live branch is neither, so reporting it there makes the two
             # numbers disagree and the next step asserts (measured).
         if os.environ.get("KVMASK_SCHED_DEBUG"):
+            self.gongga_lock_census()
             print(
                 "KVHOLE rid=%s chain=%d host_only=%d restored=%d start=%d covered=%d"
                 % (
