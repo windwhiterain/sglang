@@ -1523,12 +1523,6 @@ class Req(ReqDllmMixin):
 
     def needs_host_load_back(self) -> bool:
         """Whether any cache layer has a host hit that needs L2 H2D load_back."""
-        # A gongga restore has already materialized the rows its host hits name, so
-        # they are done rather than promised: loading again would ask for the same
-        # rows twice (measured: the next request failed outright when the restored
-        # count was added to `host_hit_length` without this).
-        if getattr(self, "gongga_restored_tokens", 0):
-            return False
         return (
             self.host_hit_length > 0
             or self.swa_host_hit_length > 0
