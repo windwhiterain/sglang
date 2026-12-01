@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import heapq
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
@@ -169,6 +170,22 @@ class FullComponent(TreeComponent):
             ].clone()
             child_cd.host_value = child_cd.host_value[split_len:].clone()
 
+    def _ledger_note(self, site, node, delta):
+        """State one ledger move and where the two counts stand after it."""
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            ct = self.component_type
+            print(
+                "LEDGER %s node=%s delta=%+d ev=%d pr=%d"
+                % (
+                    site,
+                    getattr(node, "id", node),
+                    delta,
+                    self.tree_core.component_evictable_size_.get(ct, 0),
+                    self.tree_core.component_protected_size_.get(ct, 0),
+                ),
+                flush=True,
+            )
+
     def evict_component(
         self,
         node: UnifiedTreeNode,
@@ -188,6 +205,7 @@ class FullComponent(TreeComponent):
             # both in allocator units (see reclaimable_value_len).
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[self.component_type] -= freed
+            self._ledger_note("evict", node, -freed)
             # NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
             # because SWA's free_swa still needs to read Full.value.
             # cd.value = None
@@ -331,6 +349,7 @@ class FullComponent(TreeComponent):
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] -= key_len
                 self.tree_core.component_protected_size_[ct] += key_len
+                self._ledger_note("protect", cur, key_len)
                 delta += key_len
             cd.lock_ref += 1
             self.tree_core.evictable_device_leaves.discard(cur)
@@ -380,6 +399,7 @@ class FullComponent(TreeComponent):
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] += key_len
                 self.tree_core.component_protected_size_[ct] -= key_len
+                self._ledger_note("unprotect", cur, -key_len)
             cd.lock_ref -= 1
             if cd.lock_ref == 0:
                 self.tree_core._update_evictable_leaf_sets(cur)
@@ -476,6 +496,7 @@ class FullComponent(TreeComponent):
                     self.tree_core.component_protected_size_[ct] += ledger
                 else:
                     self.tree_core.component_evictable_size_[ct] += ledger
+                self._ledger_note("materialize", n, ledger)
                 self.tree_core._update_evictable_leaf_sets(n)
 
             self.tree_core._update_evictable_leaf_sets(node)
