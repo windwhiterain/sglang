@@ -4545,15 +4545,15 @@ class UnifiedRadixCache(BasePrefixCache):
                             waited += 1
                         if len(self.cache_controller.ack_load_queue) > before:
                             self.cache_controller.ack_load_queue[-1].finish_event.synchronize()
-                        node.component_data[BASE_COMPONENT_TYPE].value = device
                         if base is not None:
-                            # Booked once, here, by the core's own helper: adding the
-                            # figure by hand as well counted the same rows twice, and
-                            # the insert path books a materialized node the same way
-                            # (measured: evictable 30 395 against 23 323).
+                            # One booking, one assignment: the core's helper does both.
+                            # Assigning here as well was redundant at best and hid
+                            # which line owned the ledger.
                             self.tree_core.set_component_device_value(
                                 node.id, BASE_COMPONENT_TYPE, device
                             )
+                        else:
+                            node.component_data[BASE_COMPONENT_TYPE].value = device
                         if os.environ.get("KVMASK_RESTORE_REG", "0") == "1":
                             self.gongga_register_positions(
                                 req.extra_key, start, start + length, node.id
@@ -4734,6 +4734,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 if value is None or len(value) != length:
                     lo += max(length, 1)
                     continue
+                here = node.component_data[BASE_COMPONENT_TYPE]
+                if here.lock_ref > 0 or here.host_lock_ref > 0:
+                    # A locked node's rows are booked as `protected`, and the pool's
+                    # own eviction never takes one (a locked node is not an evictable
+                    # leaf). Taking it here moved rows out of one bucket and left the
+                    # other one holding them: measured as a `protected` figure with no
+                    # node behind it, then as an `evictable` one. One rule, one
+                    # bucket: leave locked spans to the release that owns them.
+                    lo += max(length, 1)
+                    continue
                 slots = value.clone()
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     print(
@@ -4826,17 +4836,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 # invariant reports more evictable rows than the pool has (measured:
                 # evictable=35967 against total=23323).
                 if base is not None:
-                    # The rows are counted in whichever bucket the node's lock says:
-                    # a locked node's rows sit in `protected`, an unlocked one's in
-                    # `evictable`. Taking them out of the wrong bucket leaves the
-                    # figure that held them behind for ever (measured: protected
-                    # 8 324 with no node holding a lock).
-                    sizes = (
-                        self.tree_core.component_protected_size_
-                        if node.component_data[BASE_COMPONENT_TYPE].lock_ref > 0
-                        else self.tree_core.component_evictable_size_
-                    )
-                    sizes[BASE_COMPONENT_TYPE] -= ledger
+                    # One bucket: a victim is never locked (the loop skips those), so
+                    # its rows are evictable, exactly as the pool's own eviction
+                    # states them.
+                    self.tree_core.component_evictable_size_[
+                        BASE_COMPONENT_TYPE
+                    ] -= ledger
+                    if os.environ.get("KVMASK_SCHED_DEBUG"):
+                        print(
+                            "LEDGER offload node=%s delta=%+d ev=%d pr=%d lock=%d"
+                            % (
+                                node.id,
+                                -ledger,
+                                self.tree_core.component_evictable_size_.get(BASE_COMPONENT_TYPE, 0),
+                                self.tree_core.component_protected_size_.get(BASE_COMPONENT_TYPE, 0),
+                                node.component_data[BASE_COMPONENT_TYPE].lock_ref,
+                            ),
+                            flush=True,
+                        )
                     self.tree_core._update_evictable_leaf_sets(node)
                 # The splits above moved node boundaries, and the position ledger
                 # still names the node it recorded before them; a key derived from a
