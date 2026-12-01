@@ -159,6 +159,19 @@ class FullComponent(TreeComponent):
         host_uuid = child_cd.metadata.pop("host_uuid", None)
         if host_uuid is not None:
             new_parent.component_data[ct].metadata["host_uuid"] = host_uuid
+        # A protect figure recorded for the whole node has to be split with it: the
+        # release side takes back whatever the node it releases was charged, so a
+        # figure that stays whole on one half is taken once and a figure that is
+        # lost on both is never taken at all (measured: 8 324 rows left protected
+        # with no node holding a lock).
+        protected = int(child_cd.metadata.pop("gongga_protected", 0) or 0)
+        if protected:
+            split_len_now = len(new_parent.key)
+            rest = len(child.key) if child.key is not None else 0
+            if split_len_now + rest > 0:
+                share = protected * split_len_now // (split_len_now + rest)
+                new_parent.component_data[ct].metadata["gongga_protected"] = share
+                child_cd.metadata["gongga_protected"] = protected - share
         assert new_parent.component_data[ct].session_ids is None
         split_len = len(new_parent.key)
         if child_cd.value is not None:

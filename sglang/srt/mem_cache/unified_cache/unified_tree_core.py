@@ -16,6 +16,7 @@ cache for cache-level logic, but the TreeCore itself never touches it.
 
 from __future__ import annotations
 
+import os
 import logging
 import sys
 from array import array
@@ -1579,11 +1580,24 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cd = node.component_data[ct]
         assert cd.value is None
         cd.value = fresh_value.clone()
+        if cd.host_value is not None:
+            # The device rows just became canonical again, so the host copy is a
+            # stale duplicate of the same span. Keeping it made the read path copy
+            # old rows back over fresh ones, and it is what booked these rows a
+            # second time -- as `protected`, because the node happened to be locked
+            # (measured: unevict-insert +476 on each span an offload had taken).
+            cd.host_value = None
         n = self.components_by_type[ct].reclaimable_value_len(node)
         if cd.lock_ref > 0:
             self.component_protected_size_[ct] += n
         else:
             self.component_evictable_size_[ct] += n
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "LEDGER unevict-insert node=%s delta=%+d ev=%d pr=%d"
+                % (node.id, n, self.component_evictable_size_.get(ct, 0), self.component_protected_size_.get(ct, 0)),
+                flush=True,
+            )
         self._update_evictable_leaf_sets(node)
         # A backuped node restored from fresh KV is a duplicate right away.
         self._update_duplicate_tracking(node)
@@ -2998,6 +3012,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.component_protected_size_[component_type] += ledger
         else:
             self.component_evictable_size_[component_type] += ledger
+        if os.environ.get("KVMASK_SCHED_DEBUG"):
+            print(
+                "LEDGER set-value node=%s delta=%+d ev=%d pr=%d lock=%d"
+                % (node.id, ledger, self.component_evictable_size_.get(component_type, 0), self.component_protected_size_.get(component_type, 0), cd.lock_ref),
+                flush=True,
+            )
 
     def adjust_component_size(
         self, node_id: NodeId, component_type: ComponentType, delta: int

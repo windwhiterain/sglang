@@ -450,6 +450,14 @@ class SchedulerInvariantChecker:
             )
 
     def _report_leak(self, pool_name: str, token_msg: str):
+        # Name what still holds rows before the message goes out: the census is
+        # what turns "8 324 rows are protected" into "these nodes are".
+        census = getattr(self.tree_cache, "gongga_lock_census", None)
+        if census is not None:
+            try:
+                census()
+            except Exception:
+                pass
         msg = f"{pool_name} memory leak detected! {token_msg}"
         raise_error_or_warn(
             self,

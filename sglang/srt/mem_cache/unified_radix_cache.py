@@ -4547,10 +4547,13 @@ class UnifiedRadixCache(BasePrefixCache):
                             self.cache_controller.ack_load_queue[-1].finish_event.synchronize()
                         node.component_data[BASE_COMPONENT_TYPE].value = device
                         if base is not None:
-                            self.tree_core.component_evictable_size_[
-                                BASE_COMPONENT_TYPE
-                            ] += length
-                            self.tree_core._update_evictable_leaf_sets(node)
+                            # Booked once, here, by the core's own helper: adding the
+                            # figure by hand as well counted the same rows twice, and
+                            # the insert path books a materialized node the same way
+                            # (measured: evictable 30 395 against 23 323).
+                            self.tree_core.set_component_device_value(
+                                node.id, BASE_COMPONENT_TYPE, device
+                            )
                         if os.environ.get("KVMASK_RESTORE_REG", "0") == "1":
                             self.gongga_register_positions(
                                 req.extra_key, start, start + length, node.id
@@ -4759,10 +4762,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 if controller.ack_write_queue:
                     controller.ack_write_queue[-1].finish_event.synchronize()
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
-                # Publish the backup to the core now: until `finish_write_through`
-                # runs, the core's own answer (`is_backuped`) is False and every read
-                # of those rows comes back as an empty load spec.
-                self.tree_core.finish_write_through([node.id], node.id)
+                # No `finish_write_through` here: the restore reads `host_value` and
+                # copies the rows itself, so nothing needs the core to publish the
+                # backup -- and publishing it materializes the node through the
+                # core's own `_set_component_value`, which books the rows a second
+                # time under whichever counter the lock happens to say (measured: a
+                # protected figure that nothing ever released).
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     # Asked after the assignment: `backuped` reads host_value, so a
                     # probe before it answers about a node that has not been written
@@ -4821,9 +4826,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 # invariant reports more evictable rows than the pool has (measured:
                 # evictable=35967 against total=23323).
                 if base is not None:
-                    self.tree_core.component_evictable_size_[
-                        BASE_COMPONENT_TYPE
-                    ] -= ledger
+                    # The rows are counted in whichever bucket the node's lock says:
+                    # a locked node's rows sit in `protected`, an unlocked one's in
+                    # `evictable`. Taking them out of the wrong bucket leaves the
+                    # figure that held them behind for ever (measured: protected
+                    # 8 324 with no node holding a lock).
+                    sizes = (
+                        self.tree_core.component_protected_size_
+                        if node.component_data[BASE_COMPONENT_TYPE].lock_ref > 0
+                        else self.tree_core.component_evictable_size_
+                    )
+                    sizes[BASE_COMPONENT_TYPE] -= ledger
                     self.tree_core._update_evictable_leaf_sets(node)
                 # The splits above moved node boundaries, and the position ledger
                 # still names the node it recorded before them; a key derived from a
