@@ -4458,6 +4458,46 @@ class UnifiedRadixCache(BasePrefixCache):
             flush=True,
         )
 
+    def gongga_rows_digest(self, slots):
+        """A digest of the bytes the pool holds at these rows, layer 0 only.
+
+        The only question a probe of this feature cannot answer from counters is
+        whether the rows that went to the host are the rows that came back, so the
+        bytes themselves are hashed on both sides of the trip.
+        """
+        try:
+            import hashlib
+
+            candidates = [
+                self.token_to_kv_pool_allocator,
+                getattr(self.token_to_kv_pool_allocator, "full_attn_allocator", None),
+                getattr(self.token_to_kv_pool_allocator, "pool", None),
+                getattr(self, "mem_pool_device_allocator", None),
+                self.cache_controller.mem_pool_device_allocator
+                if self.cache_controller is not None
+                else None,
+            ]
+            buffer = None
+            for candidate in candidates:
+                getter = getattr(candidate, "get_key_buffer", None)
+                if getter is not None:
+                    buffer = getter(0)
+                    break
+            if buffer is None:
+                seen = [
+                    name
+                    for name in dir(self.token_to_kv_pool_allocator)
+                    if "pool" in name or "buffer" in name
+                ]
+                return "unavailable:no-buffer:%s:%s" % (
+                    type(self.token_to_kv_pool_allocator).__name__,
+                    ",".join(seen[:6]),
+                )
+            rows = buffer[slots].detach().to("cpu").numpy()
+            return hashlib.sha1(rows.tobytes()).hexdigest()[:16]
+        except Exception as error:
+            return "unavailable:%s" % (type(error).__name__,)
+
     def gongga_restore_holes(self, req, matched_total: int = 0) -> int:
         """Load back the host-only spans the matched path crosses.
 
@@ -4560,6 +4600,12 @@ class UnifiedRadixCache(BasePrefixCache):
                             )
                         restored += length
                         loaded = True
+                        if os.environ.get("KVMASK_SCHED_DEBUG"):
+                            print(
+                                "KVDIGEST in node=%s %s"
+                                % (node.id, self.gongga_rows_digest(device)),
+                                flush=True,
+                            )
                         if os.environ.get("KVMASK_SCHED_DEBUG"):
                             print(
                                 "KVRESTORE node=%s start=%d rows=%d"
@@ -4745,6 +4791,12 @@ class UnifiedRadixCache(BasePrefixCache):
                     lo += max(length, 1)
                     continue
                 slots = value.clone()
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        "KVDIGEST out node=%s %s"
+                        % (node.id, self.gongga_rows_digest(slots)),
+                        flush=True,
+                    )
                 if os.environ.get("KVMASK_SCHED_DEBUG"):
                     print(
                         "KVOFFSPAN rid=%s node=%s start=%d rows=%d nonzero=%d drop=%d..%d"
