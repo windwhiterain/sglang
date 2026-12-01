@@ -4401,6 +4401,42 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
         )
 
+    def _gongga_repair_positions(self, extra_key: Any, anchor) -> None:
+        """Re-register every position on the chain root -> `anchor`.
+
+        # Invariant
+
+        A position can be covered by a node of more than one branch, so the
+        ledger's one pointer per position is only meaningful for one branch at a
+        time: the branch a request is about to match. That is why the repair walks
+        this request's own chain and not the whole tree -- a global walk points
+        positions at whichever branch it visited last (measured: every position
+        repointed that way and the match collapsed from 1 932 tokens to 7).
+
+        A split moves the boundary of the node that keeps the id and hands the
+        rest to a sibling, so the ledger must be re-pointed or `_gongga_covers`
+        answers None and the key is derived afresh (measured: position 1932
+        registered to node 13, no longer covered by it, match broken there).
+        """
+        if anchor is None:
+            return
+        try:
+            node = self.tree_core.node_by_id(anchor)
+        except (KeyError, IndexError):
+            return
+        chain = []
+        while node is not None and node.parent is not None:
+            chain.append(node)
+            node = node.parent
+        chain.reverse()
+        session = self.gongga_positions.setdefault(extra_key, {})
+        start = 0
+        for node in chain:
+            length = len(node.key.token_ids) if node.key is not None else 0
+            for position in range(start, start + length):
+                session[position] = int(node.id)
+            start += length
+
     def gongga_restore_holes(self, req, matched_total: int = 0) -> int:
         """Load back the host-only spans the matched path crosses.
 
@@ -4471,6 +4507,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     queued = self.cache_controller.load(
                         data.host_value, node_id=node.id, device_indices=device
                     )
+                    if queued is not None:
+                        # The ack for this load is popped from `ongoing_load_back` by
+                        # `loading_check`; an unregistered load is a KeyError on the
+                        # next step (measured: KeyError 28). An empty record consumes
+                        # the ack without touching locks this restore never took --
+                        # the rows and the ledgers are already settled here.
+                        self.ongoing_load_back[node.id] = []
                     if queued is not None:
                         waited = 0
                         while (
@@ -4640,6 +4683,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 node, offset = holder
                 if offset > 0:
                     self.tree_core._split_node(node.key, node, offset)
+                    self._gongga_repair_positions(req.extra_key, getattr(req, "last_node", None))
                     holder = self.gongga_holder(req.extra_key, lo)
                     if holder is None:
                         break
@@ -4647,6 +4691,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 length = min(hi - lo, len(node.key.token_ids))
                 if length < len(node.key.token_ids):
                     self.tree_core._split_node(node.key, node, length)
+                    self._gongga_repair_positions(req.extra_key, getattr(req, "last_node", None))
                     holder = self.gongga_holder(req.extra_key, lo)
                     if holder is None:
                         break
