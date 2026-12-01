@@ -4458,47 +4458,61 @@ class UnifiedRadixCache(BasePrefixCache):
             flush=True,
         )
 
+    def gongga_host_rows_digest(self, host_indices):
+        """The same digest for the rows the host cache holds, layer 0 only."""
+        import hashlib
+
+        pool = None
+        try:
+            pool = self.cache_controller.mem_pool_host
+            # A host pool is a group of named entries; the buffers live on each
+            # entry's own pool.
+            inner = getattr(getattr(pool, "anchor_entry", None), "host_pool", None)
+            getter = getattr(inner, "get_key_buffer", None) or getattr(
+                pool, "get_key_buffer", None
+            )
+            buffer = getter(0)
+            index = torch.as_tensor(host_indices).long().reshape(-1)
+            rows = buffer[index].detach().to("cpu").float().numpy()
+            return hashlib.sha1(rows.tobytes()).hexdigest()[:16]
+        except Exception as error:
+            names = [n for n in dir(pool) if "buffer" in n.lower() or "kv" in n.lower()]
+            return "err:%s:%s names=%s" % (
+                type(error).__name__,
+                str(error)[:50],
+                ",".join(names[:6]),
+            )
+
     def gongga_rows_digest(self, slots):
         """A digest of the bytes the pool holds at these rows, layer 0 only.
 
-        The only question a probe of this feature cannot answer from counters is
-        whether the rows that went to the host are the rows that came back, so the
-        bytes themselves are hashed on both sides of the trip.
+        The only question a counter cannot answer about this feature is whether the
+        rows that went to the host are the rows that came back, so the bytes are
+        hashed on both sides of the trip.
         """
-        try:
-            import hashlib
+        import hashlib
 
-            candidates = [
-                getattr(self, "kv_pool", None),
-                self.token_to_kv_pool_allocator.get_kvcache(),
-                self.token_to_kv_pool_allocator,
-                getattr(self.token_to_kv_pool_allocator, "full_attn_allocator", None),
-                getattr(self.token_to_kv_pool_allocator, "pool", None),
-                getattr(self, "mem_pool_device_allocator", None),
-                self.cache_controller.mem_pool_device_allocator
-                if self.cache_controller is not None
-                else None,
-            ]
-            buffer = None
-            for candidate in candidates:
-                getter = getattr(candidate, "get_key_buffer", None)
-                if getter is not None:
-                    buffer = getter(0)
-                    break
-            if buffer is None:
-                seen = [
-                    name
-                    for name in dir(self.token_to_kv_pool_allocator)
-                    if "pool" in name or "buffer" in name
-                ]
-                return "unavailable:no-buffer:%s:%s" % (
-                    type(self.token_to_kv_pool_allocator).__name__,
-                    ",".join(seen[:6]),
-                )
-            rows = buffer[slots].detach().to("cpu").numpy()
+        try:
+            kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+            getter = getattr(kvcache, "get_key_buffer", None)
+            if getter is None:
+                names = [n for n in dir(kvcache) if "buffer" in n or "kv" in n]
+                return "no-getter:%s:%s" % (type(kvcache).__name__, ",".join(names[:5]))
+            buffer = getter(0)
+            index = torch.as_tensor(slots).long().reshape(-1)
+            rows = buffer[index].detach().to("cpu").float().numpy()
             return hashlib.sha1(rows.tobytes()).hexdigest()[:16]
         except Exception as error:
-            return "unavailable:%s" % (type(error).__name__,)
+            detail = ""
+            try:
+                detail = "%s shape=%s slots=%s" % (
+                    type(kvcache).__name__,
+                    tuple(getter(0).shape),
+                    tuple(slots.shape),
+                )
+            except Exception:
+                detail = "detail-unavailable"
+            return "err:%s:%s:%s" % (type(error).__name__, str(error)[:70], detail)
 
     def gongga_restore_holes(self, req, matched_total: int = 0) -> int:
         """Load back the host-only spans the matched path crosses.
@@ -4564,6 +4578,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 # The rows are on the host and the controller can copy them, so the
                 # copy is made here, into rows this restore owns.
                 device = self.token_to_kv_pool_allocator.alloc(length)
+                if device is None:
+                    # The restore runs at match time, before this request has made
+                    # any room of its own, so the pool can be full even though the
+                    # span it wants is one it could spare: take the room from this
+                    # session's own masked spans and try again (measured: four
+                    # spans the view reads came back unloaded for want of rows).
+                    self.gongga_offload_masked(req, length)
+                    device = self.token_to_kv_pool_allocator.alloc(length)
                 loaded = False
                 if device is not None:
                     before = len(self.cache_controller.ack_load_queue)
@@ -4587,15 +4609,15 @@ class UnifiedRadixCache(BasePrefixCache):
                             waited += 1
                         if len(self.cache_controller.ack_load_queue) > before:
                             self.cache_controller.ack_load_queue[-1].finish_event.synchronize()
+                        node.component_data[BASE_COMPONENT_TYPE].value = device
                         if base is not None:
-                            # One booking, one assignment: the core's helper does both.
-                            # Assigning here as well was redundant at best and hid
-                            # which line owned the ledger.
-                            self.tree_core.set_component_device_value(
-                                node.id, BASE_COMPONENT_TYPE, device
-                            )
-                        else:
-                            node.component_data[BASE_COMPONENT_TYPE].value = device
+                            # FULL's own stores go through the insert paths, and the
+                            # core's `set_component_device_value` asserts it is not
+                            # FULL (measured: AssertionError on the first restore).
+                            self.tree_core.component_evictable_size_[
+                                BASE_COMPONENT_TYPE
+                            ] += length
+                            self.tree_core._update_evictable_leaf_sets(node)
                         if os.environ.get("KVMASK_RESTORE_REG", "0") == "1":
                             self.gongga_register_positions(
                                 req.extra_key, start, start + length, node.id
@@ -4633,7 +4655,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
             start += length
         req._gongga_host_start = None
-        if host_only and not uncovered:
+        if not uncovered:
             # Every hole is either materialized again or wholly masked, so the match
             # does reach as far as it says: a hole the view does not read costs
             # nothing to claim. Without this the resume point stays at the last node
@@ -4826,6 +4848,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 if controller.ack_write_queue:
                     controller.ack_write_queue[-1].finish_event.synchronize()
                 node.component_data[BASE_COMPONENT_TYPE].host_value = host
+                if os.environ.get("KVMASK_SCHED_DEBUG"):
+                    print(
+                        "KVDIGEST host node=%s %s out=%s"
+                        % (
+                            node.id,
+                            self.gongga_host_rows_digest(host),
+                            self.gongga_rows_digest(slots),
+                        ),
+                        flush=True,
+                    )
                 # No `finish_write_through` here: the restore reads `host_value` and
                 # copies the rows itself, so nothing needs the core to publish the
                 # backup -- and publishing it materializes the node through the

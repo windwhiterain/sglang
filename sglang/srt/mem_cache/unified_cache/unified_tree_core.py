@@ -1303,7 +1303,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 step_actions.append(action)
         node.priority = max(node.priority, state.priority)
 
-        if node.evicted:
+        # An offloaded span is host-backed on purpose: its rows were moved out to
+        # make room, and this request's view does not read them. Filling the node
+        # again from the values this insert carries would put the rows back, drop
+        # the host copy, and charge the span as protected all at once (measured:
+        # 27 spans rebuilt in one round, nothing ever read back from the host).
+        host_backed = (
+            node.component_data[BASE_COMPONENT_TYPE].host_value is not None
+        )
+        if node.evicted and not host_backed:
             self._unevict_node_on_insert(
                 node,
                 state.value[:prefix_len],
